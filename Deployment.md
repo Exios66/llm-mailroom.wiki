@@ -1,46 +1,53 @@
-# Deployment
+# Deployment Guide
 
 ## Prerequisites
 
 - Python 3.11+
-- Docker and Docker Compose
-- OpenRouter API key (or local LLM)
-- 8GB+ RAM (16GB+ for local models)
+- OpenRouter API key (or a local LLM)
+- Docker (optional — only needed for Langfuse tracing and/or local LLMs)
+- 8GB+ RAM (16GB+ recommended for local model inference)
 
 ---
 
-## 1. Infrastructure
+## 1. Clone and Configure
 
 ```bash
-docker compose -f docker/docker-compose.yml up -d
-```
-
-Services:
-| Service | Port | Purpose |
-|---|---|---|
-| Postgres 16 | 5432 | Catalog, checkpointer, audit log |
-| ClickHouse | 8123/9000 | Langfuse analytics |
-| Langfuse | 3000 | Trace viewer UI |
-| Ollama (profile) | 11434 | Local LLM (Phase 10) |
-
----
-
-## 2. Configuration
-
-```bash
+git clone <repo-url> llm-mailroom
+cd llm-mailroom
 cp .env.example .env
 ```
 
-Critical variables:
+Edit `.env` with your values:
+
 ```bash
-OPENROUTER_API_KEY=sk-or-v1-...
-DATABASE_URL=postgresql+asyncpg://mailroom:mailroom@localhost:5432/mailroom
-DATABASE_URL_SYNC=postgresql+psycopg://mailroom:mailroom@localhost:5432/mailroom
+# Required for OpenRouter (primary provider)
+OPENROUTER_API_KEY=sk-or-v1-your-key-here
+
+# Database — SQLite by default (no server needed).
+# The file is created automatically at {MAILROOM_BASE_DIR}/mailroom.db.
+# To use Postgres instead, uncomment:
+# DATABASE_URL=postgresql+asyncpg://mailroom:mailroom@localhost:5432/mailroom
+
+# Observability (optional) — Langfuse cloud, Langfuse self-hosted, Braintrust,
+# or the local cost-free Arize Phoenix backend.
+# OBSERVABILITY_PROVIDER=auto picks Langfuse when a secret key is set, else
+# Braintrust when its key is set, else the local Phoenix backend (no cloud, no
+# tokens — the default fallback).
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+# Cloud: LANGFUSE_HOST=https://us.cloud.langfuse.com
+# Self-hosted: LANGFUSE_HOST=http://localhost:3000 (LANGFUSE_BASE_URL is an alias)
+# Alternative backends:
+#   OBSERVABILITY_PROVIDER=braintrust + BRAINTRUST_API_KEY
+#   OBSERVABILITY_PROVIDER=phoenix  (local; PHOENIX_ENDPOINT, run `phoenix serve`)
+
+# Pipeline
+MAILROOM_BASE_DIR=./data
 ```
 
 ---
 
-## 3. Install
+## 2. Install Application
 
 ```bash
 pip install -e ".[dev]"
@@ -48,85 +55,315 @@ pip install -e ".[dev]"
 
 ---
 
-## 4. Run Services
+## 3. Database
 
-Three processes:
+**Nothing to do** — SQLite tables are auto-created on first use. You'll see
+`data/mailroom.db` (catalog + audit log) and `data/checkpoints.db` (crash-resume
+state) appear after the first document is processed.
+
+If you opted for Postgres, start it and initialize:
 
 ```bash
-python pipeline/watcher.py &      # Pipeline processor
-python api/main.py &              # FastAPI server
-python pipeline/ops_monitor.py &  # Health sweeps (optional)
+docker compose -f src/config/docker/docker-compose.yml up -d postgres
+python -c "import asyncio; from storage.db import init_db; asyncio.run(init_db())"
 ```
 
 ---
 
-## 5. Verify
+## 4. Run Services
+
+Start all services (each in its own terminal or use a process manager):
 
 ```bash
+# Terminal 1: Pipeline Watcher (processes documents from inbox)
+PYTHONPATH=src python -m pipeline.watcher
+
+# Terminal 2: API Server
+PYTHONPATH=src python -m api.main
+
+# Terminal 3 (optional): Ops Monitor (system health sweeps)
+PYTHONPATH=src python -m pipeline.ops_monitor
+```
+
+Uploads are accepted by the API but only **drain** (leave the inbox and get
+processed) while the watcher is running — the inbox is the queue and the
+watcher is its consumer. `GET /health` reports `watcher_heartbeat_seconds_ago`
+(the age of the watcher's liveness beacon): if it is `null` or growing, the
+watcher is down and files will pile up in the inbox.
+
+---
+
+## 5. Verify Pipeline
+
+```bash
+# Upload a test document (returns upload_id; the watcher mints the doc_id
+# once processing starts — see it in /queue or the watcher logs)
 curl -X POST http://localhost:8000/upload \
-  -F "file=@tests/fixtures/contract/sample_msa.txt" \
+  -F "file=@src/tests/fixtures/contract/sample_msa.txt" \
   -F "matter_id=TEST-001"
 
+# Check status (use the doc_id once processing has started)
+curl http://localhost:8000/status/<doc_id>
+
+# View the queue (uploaded/processing/recent docs, incl. upload_id tracking)
+curl http://localhost:8000/queue
+
+# View audit trail
+curl http://localhost:8000/audit/<doc_id>
+
+# Check pipeline health
 curl http://localhost:8000/ops/status
 ```
+
+---
+
+## 6. Verify Observability (optional)
+
+**Langfuse cloud:** open your project dashboard at `us.cloud.langfuse.com` and confirm traces appear as documents flow through the pipeline.
+
+**Langfuse self-hosted:** open `http://localhost:3000` in your browser. Set up your first user account, generate API keys, and put them in `.env` (`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY`/`LANGFUSE_HOST`).
+
+**Braintrust:** set `OBSERVABILITY_PROVIDER=braintrust` + `BRAINTRUST_API_KEY` and check your Braintrust project's logs.
+
+**Arize Phoenix (local, cost-free):** start it with `phoenix serve` (or `python -m phoenix.server.main serve`), then open `http://localhost:6006` and confirm traces appear as documents flow. This is the default fallback in `auto` mode — no cloud subscription, no quota, nothing spent on top of the LLM API calls. The Phoenix SQLite DB can be deleted when a batch is done (pour-in, poke-around, discard).
+
+Every LLM call (classification, extraction, reports, Boss) is auto-traced; no per-node wiring is needed.
 
 ---
 
 ## Production Considerations
 
 ### Process Management
-Use systemd, supervisord, or Docker for the three processes.
+
+Use `systemd`, `supervisord`, or Docker to manage the three processes:
+
+```
+[Service] pipeline-watcher  → PYTHONPATH=src python -m pipeline.watcher
+[Service] mailroom-api      → PYTHONPATH=src uvicorn api.main:app --host 0.0.0.0 --port 8000
+[Service] ops-monitor       → PYTHONPATH=src python -m pipeline.ops_monitor
+```
 
 ### Database
-- Use managed Postgres or ensure proper backups
-- Audit log is append-only — partition by date for long retention
+
+- **Default:** a local SQLite file (`data/mailroom.db`). Back it up along with `data/checkpoints.db` and `/archive`.
+- The audit log is append-only — size will grow over time.
+- For higher volume or multi-process setups, switch to Postgres via `DATABASE_URL` and consider partitioning `audit_log` by date for long-term retention.
 
 ### Security
-- Encrypt `/archive` at rest
-- Enable Postgres encryption at rest
-- Access-control FastAPI endpoints (API keys, OAuth, network)
-- Access-control Langfuse UI (exposes full document content in traces)
-- Never expose Postgres/ClickHouse ports publicly
-- Back up `/archive` and audit log table independently
 
-### Scaling (Pilot Scale)
-- Threaded watcher + single process is sufficient for dozens/day
-- For higher volume: Redis-based queuing (deferred), multiple workers
+- Encrypt `/archive` at rest and the SQLite files at rest (filesystem encryption, cloud KMS, etc.)
+- Access-control the FastAPI endpoints (API keys, OAuth, or network-level)
+- Access-control the Langfuse UI (it exposes full document content in traces)
+- Do not expose Postgres or ClickHouse ports publicly (if you run them for Langfuse)
+- Back up `/archive` and the audit log table independently
+
+### Scaling
+
+For pilot scale (dozens of documents/day):
+- The current architecture (threaded watcher, single process) is sufficient
+- SQLite handles the concurrency comfortably at this scale
+
+For higher volumes:
+- Consider Redis-based queuing (deferred per the roadmap)
+- Multiple watcher workers with distinct worker IDs (claim mechanism already handles this)
+- Load-balance the API behind a reverse proxy
 
 ### Monitoring
-- Langfuse: LLM call traces, latency, token usage
-- `/ops/status`: Pipeline metrics
-- Ops monitor: Automated periodic health sweeps
+
+- Langfuse: live trace viewer for LLM call latency, token usage, error rates
+- `/ops/status`: pipeline-level metrics (stuck docs, review backlog, error rates)
+- Ops monitor: automated periodic sweeps with Boss agent analysis
+- Standard infrastructure monitoring for Postgres, ClickHouse, disk usage on `/archive`
 
 ---
 
-## Docker Deployment
+## Docker Deployment (Full Stack)
 
-Add application services to docker-compose:
+A production Docker setup would include the application as a service:
 
 ```yaml
+# Example addition to docker-compose.yml (not included by default)
 services:
   mailroom-api:
     build: .
-    command: python api/main.py
-    ports: ["8000:8000"]
+    command: PYTHONPATH=src python -m api.main
+    ports:
+      - "8000:8000"
     environment:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
-      - DATABASE_URL=postgresql+asyncpg://mailroom:mailroom@postgres:5432/mailroom
+      # SQLite by default — data lives in the volume below.
+      - MAILROOM_BASE_DIR=/data
     volumes:
       - mailroom_data:/data
-    depends_on:
-      postgres:
-        condition: service_healthy
 ```
+
+---
+
+## Backup & Restore
+
+The audit log is the compliance record — backup strategy is a critical concern. The following guidance covers the SQLite default; the same principles apply to Postgres.
+
+### What to back up
+
+| Artifact | Path | Purpose | Frequency |
+|---|---|---|---|
+| Catalog DB | `data/mailroom.db` | matters, documents, audit_log | Daily (or continuous) |
+| Crash-resume checkpoints | `data/checkpoints.db` | LangGraph in-flight state | Daily |
+| Archived documents | `data/archive/` | Final durable document copies | Continuous (as docs are archived) |
+| Manifests | `data/manifests/` | Self-contained per-document records (mirror of manifest JSON) | Daily |
+| Mirrored run logs | `data/langfuse_logs/` | Offline analysis copies of traces | Optional — only if you use `sync_langfuse_logs.py` |
+
+### SQLite backup
+
+SQLite files are safe to copy with a consistent snapshot. **Do not** copy a live `.db` file while the watcher/API are writing to it without a safe snapshot mechanism:
+
+```bash
+# Recommended: use SQLite's online backup (safe while the service is running)
+sqlite3 data/mailroom.db ".backup 'backup/mailroom.db'"
+sqlite3 data/checkpoints.db ".backup 'backup/checkpoints.db'"
+
+# Or, stop services, then plain copy:
+# (stop watcher + API + ops monitor)
+cp data/mailroom.db backup/
+cp data/checkpoints.db backup/
+```
+
+Schedule a daily snapshot via cron:
+
+```cron
+# Daily 2am — safe online snapshot
+0 2 * * * cd /path/to/llm-mailroom && \
+  mkdir -p backup/$(date +\%Y-\%m-\%d) && \
+  sqlite3 data/mailroom.db ".backup 'backup/$(date +\%Y-\%m-\%d)/mailroom.db'" && \
+  sqlite3 data/checkpoints.db ".backup 'backup/$(date +\%Y-\%m-\%d)/checkpoints.db'" && \
+  cp -R data/archive backup/$(date +\%Y-\%m-\%d)/archive && \
+  cp -R data/manifests backup/$(date +\%Y-\%m-\%d)/manifests
+```
+
+Retain a rotation window (e.g. 30–90 days) sized to your compliance requirements. The audit log is append-only — backups are the only way to reconstruct it.
+
+### Postgres backup
+
+If using `DATABASE_URL` with Postgres, use `pg_dump`:
+
+```bash
+pg_dump -h localhost -U mailroom mailroom > backup/mailroom-$(date +%F).sql
+```
+
+### Restore procedure
+
+1. Stop the watcher, API, and ops monitor (prevents writes during restore).
+2. Restore the catalog DB:
+   ```bash
+   # SQLite
+   cp backup/mailroom.db data/mailroom.db
+   cp backup/checkpoints.db data/checkpoints.db
+   # Postgres
+   # psql -h localhost -U mailroom mailroom < backup/mailroom-YYYY-MM-DD.sql
+   ```
+3. Restore `/archive` and `/manifests`:
+   ```bash
+   cp -R backup/archive data/archive
+   cp -R backup/manifests data/manifests
+   ```
+4. Restart services.
+5. **Verify the audit chain**: `curl http://localhost:8000/audit/<doc_id>` must report `"chain_valid": true`. If hashes break, the restored DB and manifests are out of sync (e.g. mixed backup dates).
+
+### Disaster-recovery checklist
+
+- [ ] Archives + manifests + catalog DB backed up from the same point in time
+- [ ] Audit chain verified after every restore
+- [ ] Backups stored off-host (cloud object storage, WORM bucket, etc.)
+- [ ] Test a restore at least quarterly — an untested backup is not a backup
+- [ ] Encrypt backups at rest (they contain confidential client documents)
+
+### Logging & Log Rotation
+
+The pipeline emits **structured logs to stdout** (structlog, `LOG_FORMAT=json|pretty`, level `LOG_LEVEL`) — it does not write log files itself. Log file capture, rotation, and retention are the responsibility of the process manager (systemd, supervisord, Docker). Recommended policies:
+
+| Concern | Recommendation |
+|---|---|
+| **Capture** | Redirect each service's stdout/stderr to a log file (see examples below) |
+| **Rotation** | Rotate daily or at 100MB, whichever comes first |
+| **Retention** | Keep 14–30 days (or as required by your retention policy); the audit log in SQLite is the long-term compliance record, logs are operational only |
+| **Format** | Use `LOG_FORMAT=json` in production so rotated logs are machine-parseable |
+
+**systemd** (`journald` handles rotation automatically):
+
+```ini
+[Service]
+ExecStart=/usr/bin/PYTHONPATH=src python -m pipeline.watcher
+StandardOutput=journal
+StandardError=journal
+```
+
+**supervisord:**
+
+```ini
+[program:watcher]
+command=/usr/bin/PYTHONPATH=src python -m pipeline.watcher
+stdout_logfile=/var/log/mailroom/watcher.log
+stdout_logfile_maxbytes=100MB
+stdout_logfile_backups=14
+stderr_logfile=/var/log/mailroom/watcher.err.log
+stderr_logfile_maxbytes=100MB
+stderr_logfile_backups=14
+```
+
+**logrotate** (if you redirect output to files manually):
+
+```
+/var/log/mailroom/*.log {
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+```
+
+**JSON logs + rotation:** when `LOG_FORMAT=json`, each line is a self-contained JSON object — safe to rotate at any line boundary, no partial-line concerns.
 
 ---
 
 ## Troubleshooting
 
-| Issue | Fix |
-|---|---|
-| Watcher not picking up files | Check `MAILROOM_BASE_DIR`, file extensions, watcher logs |
-| Postgres connection errors | Verify `DATABASE_URL`, check Postgres is running |
-| Langfuse no traces | Verify host, API keys, check container health |
-| LLM provider errors | Check API key, credits, network connectivity |
+### Watcher not picking up files
+
+- Check that `MAILROOM_BASE_DIR` points to an existing directory
+- Verify file extension is in the accepted list (`config/taxonomy.yaml` → `file_extensions`)
+- Check watcher logs for errors
+
+### Database errors
+
+- **SQLite:** verify the `data/` directory is writable; the DB files are created automatically. If the DB was created by a different `MAILROOM_BASE_DIR`, point it back or delete the old files.
+- **Postgres:** verify `DATABASE_URL` in `.env` and that Postgres is running: `docker compose -f src/config/docker/docker-compose.yml ps`
+
+### Langfuse not showing traces
+
+- Check `OBSERVABILITY_PROVIDER` — must be `auto` or `langfuse`
+- Check `LANGFUSE_HOST` is correct (cloud: `https://us.cloud.langfuse.com`)
+- For self-hosted: verify the Langfuse container is healthy and API keys in `.env` match the Langfuse UI project settings
+- The pipeline runs without Langfuse — it degrades gracefully
+
+### Braintrust not showing traces
+
+- Check `OBSERVABILITY_PROVIDER=braintrust` and `BRAINTRUST_API_KEY`/`BRAINTRUST_PROJECT` are set
+- Braintrust is a no-op until the API key is present
+
+### No traces in `auto` mode after dropping cloud keys
+
+With no `LANGFUSE_SECRET_KEY` or `BRAINTRUST_API_KEY`, `auto` falls through to the
+local Arize Phoenix backend (cost-free). To see traces:
+- Start Phoenix: `phoenix serve`, then open `http://localhost:6006`
+- Verify `PHOENIX_TRACING` is not `disabled` and `PHOENIX_ENDPOINT` matches Phoenix
+- Set `OBSERVABILITY_PROVIDER=phoenix` explicitly if you want to force it
+- Set `OBSERVABILITY_PROVIDER=none` only if you want tracing fully off
+
+### LLM provider errors
+
+- OpenRouter: verify `OPENROUTER_API_KEY` and check usage/credits at openrouter.ai
+- Ollama: verify the model is pulled (`ollama pull qwen3:7b`) and the service is running
+- Check `DEFAULT_PROVIDER` env var isn't accidentally overriding your intended provider

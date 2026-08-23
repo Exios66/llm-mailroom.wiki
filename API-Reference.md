@@ -1,52 +1,84 @@
 # API Reference
 
-Mailroom exposes a FastAPI server on port 8000.
+Mailroom exposes a FastAPI server on port 8000 by default.
 
-## Start the API
+## Starting the API
 
 ```bash
-python api/main.py
+PYTHONPATH=src python -m api.main
 # or
-uvicorn api.main:app --host 0.0.0.0 --port 8000
+PYTHONPATH=src uvicorn api.main:app --host 0.0.0.0 --port 8000
 ```
-
-**Interactive docs:** `http://localhost:8000/docs` (Swagger) | `http://localhost:8000/redoc` (ReDoc)
 
 ---
 
 ## Endpoints
 
-### `GET /health`
+### Health Check
 
-Health check.
+```
+GET /health
+```
+
+Checks the API plus best-effort dependency health: LLM provider connectivity (resolves the sorter agent's provider, pings the models endpoint — no completion tokens spent) and database reachability (`SELECT 1`).
 
 **Response:**
 ```json
-{"status": "ok", "service": "mailroom"}
+{
+    "status": "ok",
+    "service": "mailroom",
+    "checks": {
+        "llm_provider": {
+            "status": "ok",
+            "detail": "openrouter:qwen/qwen3.7-flash",
+            "provider": "openrouter"
+        },
+        "database": {
+            "status": "ok",
+            "detail": "database reachable"
+        },
+        "ingestion_paused": false,
+        "pause_info": null,
+        "inbox_pending": 3,
+        "watcher_heartbeat_seconds_ago": 2
+    }
+}
 ```
+
+`status` is `"ok"` when all checks pass, `"degraded"` when any dependency is unreachable (e.g. provider resolution fails, missing API key, or the models endpoint is down). Dependency checks are best-effort and never block the response.
+
+`watcher_heartbeat_seconds_ago` is the age of the watcher's liveness beacon — how recently the watcher process touched its heartbeat file. Uploads only drain (leave the inbox) while the watcher is running, so a `null`/growing value here means files will pile up in the inbox.
 
 ---
 
-### `POST /upload`
+### Upload Document
 
-Upload a document to the pipeline inbox.
+```
+POST /upload
+```
+
+Upload a document to the pipeline inbox. The watcher picks it up automatically and runs the pipeline — no new pipeline run needs to be initialized per upload; the inbox is the queue.
+
+The uploaded file is written to the inbox and a small `<file>.meta` sidecar persists the upload metadata (the submitted `matter_id`, a tracking `upload_id`, upload time, size). The watcher reads the sidecar so the document is filed under the matter you submitted. `matter_id` is honored directly — it does **not** fall back to the filename heuristic when provided.
 
 **Form Data:**
-
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `file` | file | Yes | Document to upload |
+| `file` | file | Yes | Document file to upload |
 | `matter_id` | string | No | Matter ID (default: "DEFAULT") |
 
-**Response (202):**
+**Response (202 Accepted):**
 ```json
 {
     "status": "accepted",
     "file": "contract.pdf",
+    "upload_id": "1f2a3b4c5d6e",
     "matter_id": "MATTER-001",
-    "message": "File queued for processing"
+    "message": "File queued for processing — watcher will pick it up."
 }
 ```
+
+`upload_id` is the tracking id for this upload — it appears in the `GET /queue` listing until the file is claimed. The pipeline's `doc_id` (for `GET /status/{doc_id}`) is minted when the watcher starts processing, so poll `GET /queue` or watch the watcher logs for it.
 
 **Example:**
 ```bash
@@ -57,14 +89,61 @@ curl -X POST http://localhost:8000/upload \
 
 ---
 
-### `POST /review/{doc_id}/resolve`
+### View the Queue
 
-Resolve a document in human review.
+```
+GET /queue
+```
 
-**Path Parameters:** `doc_id` (string) — Document ID
+Live view of the inbox → processing queue: files currently queued in the inbox (with their `/upload` metadata, including the `upload_id`), files currently being processed by watcher workers, and the most recently updated documents from the catalog.
+
+**Response:**
+```json
+{
+    "queued": [
+        {
+            "file": "contract.pdf",
+            "size": 2048,
+            "upload_id": "1f2a3b4c5d6e",
+            "matter_id": "MATTER-001",
+            "uploaded_at": "2026-08-15T17:00:00+00:00"
+        }
+    ],
+    "queued_count": 1,
+    "processing": [{"file": "other.pdf", "worker": "a1b2c3d4"}],
+    "processing_count": 1,
+    "recent": [
+        {
+            "doc_id": "550e8400-e29b-41d4-a716-446655440000",
+            "file": "done.pdf",
+            "matter_id": "MATTER-001",
+            "stage": "archived",
+            "doc_type": "contract",
+            "updated_at": "2026-08-15T17:05:00+00:00"
+        }
+    ],
+    "timestamp": "2026-08-15T17:06:00+00:00"
+}
+```
+
+Auth-gated like the other management endpoints.
+
+---
+
+### Resolve Human Review
+
+```
+POST /review/{doc_id}/resolve
+```
+
+Resolve a document that's been routed to human review.
+
+**Path Parameters:**
+| Parameter | Type | Description |
+|---|---|---|
+| `doc_id` | string | Document ID from the manifest |
 
 **Form Data:**
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `decision` | string | Yes | `approved` or `rejected` |
@@ -72,21 +151,38 @@ Resolve a document in human review.
 
 **Response:**
 ```json
-{"status": "ok", "doc_id": "550e8400-...", "decision": "approved", "notes": "Confirmed"}
+{
+    "status": "ok",
+    "doc_id": "550e8400-e29b-41d4-a716-446655440000",
+    "decision": "approved",
+    "notes": "Classification confirmed — proceed"
+}
 ```
 
-**Errors:** 400 (not in review, invalid decision) | 404 (manifest not found)
+**Errors:**
+- `400`: Document not in review stage
+- `400`: Invalid decision value
+- `404`: Manifest not found
 
 ---
 
-### `GET /status/{doc_id}`
+### Get Document Status
 
-Get pipeline status of a document.
+```
+GET /status/{doc_id}
+```
+
+Retrieve the current pipeline status of a document.
+
+**Path Parameters:**
+| Parameter | Type | Description |
+|---|---|---|
+| `doc_id` | string | Document ID |
 
 **Response:**
 ```json
 {
-    "doc_id": "550e8400-...",
+    "doc_id": "550e8400-e29b-41d4-a716-446655440000",
     "matter_id": "MATTER-001",
     "stage": "archived",
     "doc_type": "contract",
@@ -102,9 +198,18 @@ Get pipeline status of a document.
 
 ---
 
-### `GET /matters/{matter_id}`
+### Get Matter Documents
 
-List all documents in a matter.
+```
+GET /matters/{matter_id}
+```
+
+List all documents associated with a matter.
+
+**Path Parameters:**
+| Parameter | Type | Description |
+|---|---|---|
+| `matter_id` | string | Matter ID |
 
 **Response:**
 ```json
@@ -126,9 +231,18 @@ List all documents in a matter.
 
 ---
 
-### `GET /audit/{doc_id}`
+### Get Audit Trail
 
-Retrieve the full hash-chained audit trail with validity check.
+```
+GET /audit/{doc_id}
+```
+
+Retrieve the full hash-chained audit trail for a document, including a validity check.
+
+**Path Parameters:**
+| Parameter | Type | Description |
+|---|---|---|
+| `doc_id` | string | Document ID |
 
 **Response:**
 ```json
@@ -145,18 +259,31 @@ Retrieve the full hash-chained audit trail with validity check.
             "prev_hash": "",
             "entry_hash": "a1b2c3...",
             "timestamp": "2024-01-15T10:30:01.000Z"
+        },
+        {
+            "entry_id": "...",
+            "event": "extracted",
+            "actor": "contracts_specialist",
+            "detail": {"confidence": 0.91},
+            "prev_hash": "a1b2c3...",
+            "entry_hash": "d4e5f6...",
+            "timestamp": "2024-01-15T10:30:05.000Z"
         }
     ]
 }
 ```
 
-`chain_valid: false` indicates tampering or hash chain corruption.
+The `chain_valid` field is `true` if all hash links are intact. `false` indicates tampering or corruption.
 
 ---
 
-### `GET /ops/status`
+### Operations Status
 
-Pipeline-wide operational metrics.
+```
+GET /ops/status
+```
+
+Get pipeline-wide operational metrics.
 
 **Response:**
 ```json
@@ -173,20 +300,119 @@ Pipeline-wide operational metrics.
 
 | Field | Description |
 |---|---|
-| `stuck_documents` | Documents stale in processing/inbox >15min |
+| `stuck_documents` | Documents in `processing` or `inbox` state for >15 minutes |
 | `review_queue` | Documents awaiting human review |
-| `error_rates` | Per-doc-type: total, failed, and review counts |
+| `error_rates` | Per-doc-type breakdown: total, failed, and review counts |
+
+---
+
+### Ops Sweep
+
+```
+POST /ops/sweep
+```
+
+Run a **one-off Boss ops-monitor sweep on demand** (same logic as the scheduled `pipeline/ops_monitor.py`, without waiting for the interval). Gathers system metrics, runs the Boss agent's analysis, and — if the Boss recommends `pause_ingestion` — writes the `ops_monitor_paused` flag (which the watcher honors). Use this to inspect system health interactively or to trigger a pause without touching the running monitor.
+
+**Response:**
+```json
+{
+    "status": "ok",
+    "findings": ["review backlog growing: 12 documents waiting"],
+    "severity": "warning",
+    "recommended_action": "alert",
+    "paused_ingestion": false,
+    "timestamp": "2024-01-15T10:35:00.000Z"
+}
+```
+
+**Errors:**
+- `500`: Metrics gathering or Boss analysis failed
+
+---
+
+### Resume Ingestion
+
+```
+POST /ops/resume
+```
+
+Clear the `ops_monitor_paused` flag so the watcher resumes processing new files. The watcher honors the flag on every file event, so this takes effect without a restart.
+
+**Response:**
+```json
+{
+    "status": "ok",
+    "was_paused": true,
+    "paused_ingestion": false
+}
+```
+
+`was_paused` is `true` if the pause flag existed and was cleared; `false` if ingestion was not paused.
 
 ---
 
 ## Error Responses
 
+All errors follow a consistent format:
+
 ```json
-{"detail": "Error message"}
+{
+    "detail": "Error message description"
+}
 ```
 
 | Status | Meaning |
 |---|---|
-| 400 | Bad request |
-| 404 | Not found |
-| 500 | Internal / DB unavailable |
+| `400` | Bad request — invalid input |
+| `404` | Resource not found |
+| `500` | Internal server error / database unavailable |
+
+---
+
+## Interactive Docs
+
+When the API is running, visit:
+
+- **Swagger UI**: `http://localhost:8000/docs`
+- **ReDoc**: `http://localhost:8000/redoc`
+
+---
+
+## API Versioning
+
+The Mailroom API is currently **unversioned**. All endpoints are served from the root path (`/`) without a version prefix. This is acceptable while the API is internal and pre-1.0, but the following conventions apply:
+
+### Versioning policy
+
+| Concern | Policy |
+|---|---|
+| **Current status** | Unversioned (pre-1.0), internal use only |
+| **Version prefix** | Planned: `/v1/` when the first breaking change ships |
+| **Backwards compatibility** | Breaking changes are grouped into a single release; the old route set is deprecated for one minor release before removal |
+| **Response evolution** | Additive fields in JSON responses are allowed within a version (consumers must ignore unknown fields) |
+| **Removal of fields** | Always a breaking change → new version |
+| **Content type** | `application/json` only |
+
+### Guidance for API consumers
+
+- Treat the API as unstable: pin to the Mailroom release you integrate against (see `CHANGELOG.md`).
+- Do not depend on undocumented response fields — only fields documented in this reference are stable.
+- Breaking changes are announced in `CHANGELOG.md` under the "Breaking changes" section of the release.
+
+### Planned `/v1/` layout
+
+When versioning ships, routes will move under a prefix:
+
+```
+GET  /v1/health
+POST /v1/upload
+GET  /v1/queue
+POST /v1/review/{doc_id}/resolve
+GET  /v1/status/{doc_id}
+GET  /v1/matters/{matter_id}
+GET  /v1/audit/{doc_id}
+GET  /v1/ops/status
+```
+
+The unversioned routes will continue to work during the deprecation window, then be removed.

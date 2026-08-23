@@ -1,91 +1,215 @@
-# Development Guide
+# Testing Guide
 
-## Project Structure
+## Test Structure
 
 ```
-mailroom/
-  agents/          # Specialist agents (Sorter, Contract, Corp, etc.)
-  graph/           # LangGraph: state, nodes, routing
-  llm/             # Provider-agnostic client
-  schemas/         # Pydantic models
-  pipeline/        # Watcher, bins, ops monitor
-  storage/         # Postgres: catalog, audit log
-  api/             # FastAPI
-  observability/   # Langfuse callbacks
-  config/          # taxonomy.yaml
-  docker/          # docker-compose
-  tests/           # pytest suite
-  docs/            # In-repo documentation
-  wiki/            # GitHub wiki pages
+tests/
+├── conftest.py                  # Shared fixtures and mocks
+├── test_agents/
+│   ├── __init__.py
+│   ├── test_sorter.py           # Sorter agent unit tests
+│   └── test_specialists.py      # All specialist + Boss unit tests
+├── test_routing.py              # Confidence-based routing logic
+├── test_audit_log.py            # Hash-chain integrity tests
+├── test_pipeline_e2e.py         # End-to-end pipeline tests
+└── fixtures/
+    ├── contract/                # 3 sample contracts (MSA, NDA, ambiguous)
+    ├── corporate_record/        # 2 sample corp records (bylaws, resolution)
+    ├── due_diligence/           # 2 sample DD docs (report, checklist)
+    ├── correspondence/          # 2 sample correspondences (demand letter, memo)
+    └── compliance_filing/       # 2 sample filings (10-K, state filing)
 ```
 
 ---
 
-## Development Setup
-
-```bash
-pip install -e ".[dev]"
-docker compose -f docker/docker-compose.yml up -d postgres
-```
-
 ## Running Tests
 
 ```bash
-pytest tests/ -v                          # All tests
-pytest tests/test_agents/ -v              # Agent unit tests
-pytest tests/test_routing.py -v           # Routing logic
-pytest tests/test_audit_log.py -v         # Hash chain
-pytest tests/test_pipeline_e2e.py -v      # E2E pipeline
-pytest tests/ --cov=. --cov-report=html   # Coverage
+# All tests
+pytest -v
+
+# By test file
+pytesttest_agents/test_sorter.py -v
+pytesttest_agents/test_specialists.py -v
+pytesttest_routing.py -v
+pytesttest_audit_log.py -v
+pytesttest_pipeline_e2e.py -v
+
+# By test name pattern
+pytest -v -k "sorter"
+
+# With coverage
+pytest --cov=. --cov-report=html --cov-report=term
+
+# With verbose output
+pytest -v -s
 ```
 
-## Test Structure
+---
 
-- **Unit tests**: 25 agent tests with mocked LLM calls
-- **Routing tests**: 12 conditional edge tests
-- **Audit tests**: 9 hash chain integrity tests
-- **E2E tests**: 4 full pipeline tests with mocked LLM
+## Test Categories
 
-## Adding a New Document Type
+### Agent Unit Tests (`test_agents/`)
 
-1. Add entry to `config/taxonomy.yaml` under `doc_classes`
-2. Create Pydantic schema in `schemas/documents.py`
-3. Register in `EXTRACTION_SCHEMAS` dict
-4. Create agent class in `agents/` (extend `BaseAgent`)
-5. Add dispatch entry in `graph/build_graph.py` (`extract_node` and `retry_extract_node`)
-6. Add agent config under `agents` in `config/taxonomy.yaml`
-7. Add test fixtures in `tests/fixtures/<new_type>/`
-8. Add unit tests in `tests/test_agents/`
+**37 tests** covering:
+- Sorter: classification across all doc types, low-confidence cases, JSON parse errors, output validation
+- Contracts Specialist: extraction accuracy, confidence scoring
+- Corporate Records Specialist: entity/record extraction
+- Due Diligence Specialist: risk flag detection
+- Correspondence Specialist: action item extraction
+- Compliance Specialist: filing type identification
+- Boss Agent: adjudication decisions, system metrics analysis
 
-## Adding a New Provider
+All LLM calls are **mocked** — tests assert schema conformance and confidence-path branching without real API calls.
 
-1. Add provider config to `llm/providers.py` in `_build_providers()`
-2. Add default models to `DEFAULT_MODELS` dict
-3. Add agent model mapping in `config/taxonomy.yaml`
+### Routing Tests (`test_routing.py`)
 
-## LangGraph Node Contract
+**12 tests** covering every conditional edge:
+- High confidence → proceed
+- Low confidence → retry → retry again → human review
+- Conflict detection → Boss escalation
+- Boss decision → compile_report or human review
+- Human review → approved or failed
 
-Every node function signature:
+### Audit Log Tests (`test_audit_log.py`)
+
+**9 tests** covering:
+- Hash computation and chaining
+- Chain verification (valid chains)
+- Tamper detection (modified hash)
+- Broken link detection (wrong prev_hash)
+- Empty chain handling
+- Deterministic hashing
+
+### E2E Pipeline Tests (`test_pipeline_e2e.py`)
+
+**4 tests** covering full pipeline runs:
+- Happy path: contract document → archived
+- Low confidence path: ambiguous document → review
+- Ingest node: manifest creation and file reading
+- Full pipeline with mocked LLM: correspondence → archived
+
+These tests spin up a complete LangGraph graph with all 13 nodes and mock the LLM layer, verifying:
+- State flows through all nodes correctly
+- Files move between bins
+- Archive paths are correct
+- Manifests are created
+
+---
+
+## Test Fixtures
+
+### Pilot sample set
+
+For live end-to-end pilots (not the unit suite), see `docs/examples/samples/`: 30 legal
+PDFs (real CC-BY-4.0 CUAD/Atticus contracts + LegalBench MAUD merger agreements +
+public-domain Pile of Law court opinions + repo-written synthetic text) with a
+ground-truth `manifest.csv`, built by `scripts/prepare_samples.py` (and
+`scripts/fetch_external_samples.py` for the external corpus) and evaluated by
+`scripts/run_pilot.py` (`--mock` for a deterministic run over the full 30-sample
+set, `--real` for actual LLM accuracy on the 21 real committed documents, 
+`--baseline` to diff two runs, `--source <corpus>` to run one dataset). Real
+runs are restricted to the actual committed legal documents (CUAD/Atticus PDFs,
+LegalBench, Pile of Law); the repo-written synthetic `.txt` samples are mock-only
+and are refused by `--real`. See `docs/examples/samples/README.md`.
+
+### Shared Fixtures (`conftest.py`)
+
+| Fixture | Description |
+|---|---|
+| `temp_base_dir` | Creates a temporary `MAILROOM_BASE_DIR` with all bin directories |
+| `mock_openai_client` | Mocks `llm.client.OpenAI` with a high-confidence contract response |
+| `mock_low_confidence_client` | Mocks with a low-confidence response |
+| `sample_*_text` | Reads fixture files for each doc type |
+| `all_fixture_files` | Dictionary of all fixture file contents |
+
+### Document Fixtures (`src/tests/fixtures/`)
+
+| Fixture | Type | Purpose |
+|---|---|---|
+| `sample_msa.txt` | Contract | Full Master Services Agreement — happy path |
+| `sample_nda.txt` | Contract | NDA — simpler contract variant |
+| `ambiguous_doc.txt` | Contract | Deliberately vague — tests low-confidence path |
+| `sample_bylaws.txt` | Corporate Record | Full corporate bylaws |
+| `sample_resolution.txt` | Corporate Record | Board resolution |
+| `sample_dd_report.txt` | Due Diligence | Comprehensive DD report with risk flags |
+| `sample_checklist.txt` | Due Diligence | Simple DD checklist — tests sparse data |
+| `sample_demand_letter.txt` | Correspondence | Formal demand letter — action items |
+| `ambiguous_memo.txt` | Correspondence | Interoffice memo mixing multiple doc types |
+| `sample_10k.txt` | Compliance Filing | SEC 10-K filing |
+| `sample_state_filing.txt` | Compliance Filing | State annual report |
+| `sample_opinion.txt` | Court Opinion | Appellate opinion — exercises suppression + weight-of-evidence issues |
+
+---
+
+## Writing New Tests
+
+### Agent Unit Test Pattern
 
 ```python
-def node_name(state: DocumentState) -> dict[str, Any]:
-    # state: current DocumentState TypedDict
-    # return: dict of fields to update in state
-    ...
+class TestNewAgent:
+    def test_extract(self, sample_text, mock_openai_client):
+        # Set the mock response
+        mock_openai_client.chat.completions.create.return_value \
+            .choices[0].message.content = '{"field": "value", "confidence": 0.95}'
+
+        # Import and instantiate
+        from agents.new_specialist import NewSpecialist
+        agent = NewSpecialist()
+        agent.client = mock_openai_client
+        agent.model = "test-model"
+
+        # Call and assert
+        result = agent.extract(sample_text[:1000])
+        assert result.get("confidence", 0) >= 0.80
+        assert "value" in result.get("field", "")
 ```
 
-Conditional edge functions:
+### Routing Test Pattern
 
 ```python
-from typing import Literal
-def routing_fn(state: dict) -> Literal["node_a", "node_b", "node_c"]:
-    ...
+from graph.routing import after_classify
+
+def test_routing_scenario():
+    state = {
+        "classification_confidence": 0.50,
+        "classification_attempts": 1,
+        "doc_type": "contract",
+    }
+    assert after_classify(state) == "retry_classify"
 ```
 
-## Key Design Rules
+### E2E Test Pattern
 
-1. No provider-specific code in agents — use `BaseAgent.__init__` for LLM client
-2. No hardcoded thresholds or doc types — everything reads from `config/taxonomy.yaml`
-3. All filesystem operations go through `pipeline/bins.py` — never direct `os.rename`/`shutil.move`
-4. Audit entries are created by `build_audit_entry()` in `schemas/audit.py` — never manual hash computation
-5. Langfuse is optional — use `observability/langfuse_setup.py` which has noop fallback
+```python
+def test_full_pipeline(self, temp_base_dir, mock_openai_client):
+    from graph.build_graph import build_graph
+
+    # Create test file
+    inbox = temp_base_dir / "pipeline" / "inbox"
+    test_file = inbox / "test.txt"
+    test_file.write_text("Document content...")
+
+    # Build graph and run
+    graph = build_graph()
+    config = {"configurable": {"thread_id": "test-1"}}
+    result = graph.invoke(initial_state, config)
+
+    # Assert final state
+    assert result["stage"] == "archived"
+```
+
+---
+
+## Test Configuration
+
+In `pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]
+```
+
+Tests auto-discover asyncio fixtures. No `@pytest.mark.asyncio` decorator needed for sync tests — the graph now uses sync nodes.
