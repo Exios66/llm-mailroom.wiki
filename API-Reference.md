@@ -10,9 +10,28 @@ PYTHONPATH=src python -m api.main
 PYTHONPATH=src uvicorn api.main:app --host 0.0.0.0 --port 8000
 ```
 
+The-Mailroom Observatory ([PR #30](https://github.com/Exios66/The-Mailroom/pull/30))
+needs this process reachable as `MAILROOM_PIPELINE_URL` (token =
+`MAILROOM_API_TOKEN`, prefix `/v1`). Inbox **Queue a document** posts
+`POST /v1/upload`; REVIEW posts `POST /v1/review/{doc_id}/resolve`. A
+Hugging Face Space floor cannot use `127.0.0.1` — use the producer Space
+URL. Pairing: [`deploy/space/PAIRING.md`](../deploy/space/PAIRING.md).
+Off-loopback bind requires a token. Container / Space:
+
+```bash
+docker compose -f deploy/docker-compose.producer.yml --env-file .env up -d --build
+# hosted: PYTHONPATH=src python src/scripts/publish_space.py --check
+```
+
 ---
 
 ## Endpoints
+
+Each route below is also mounted under `/v1` (for example `GET /health` and
+`GET /v1/health` share the same handler). Prefer the `/v1` prefix. Management
+routes except health require a bearer token (`MAILROOM_API_TOKEN`, or a
+comma-separated `MAILROOM_API_TOKENS` set). Revoke a rotated key with
+`MAILROOM_API_TOKEN_REVOKED` without restarting a second process.
 
 ### Health Check
 
@@ -27,6 +46,9 @@ Checks the API plus best-effort dependency health: LLM provider connectivity (re
 {
     "status": "ok",
     "service": "mailroom",
+        "producer": true,
+        "review_resolve": true,
+        "inbox_upload": true,
     "checks": {
         "llm_provider": {
             "status": "ok",
@@ -37,17 +59,23 @@ Checks the API plus best-effort dependency health: LLM provider connectivity (re
             "status": "ok",
             "detail": "database reachable"
         },
+        "observability": {
+            "status": "ok",
+            "detail": "provider: langfuse"
+        },
         "ingestion_paused": false,
         "pause_info": null,
+        "watcher": "live",
+        "watcher_embedded": true,
         "inbox_pending": 3,
         "watcher_heartbeat_seconds_ago": 2
     }
 }
 ```
 
-`status` is `"ok"` when all checks pass, `"degraded"` when any dependency is unreachable (e.g. provider resolution fails, missing API key, or the models endpoint is down). Dependency checks are best-effort and never block the response.
+`status` is `"ok"` when all checks pass, `"degraded"` when any dependency is unreachable (e.g. provider resolution fails, missing API key, the models endpoint is down, ingestion is paused, the watcher lamp is `stale`/`missing`, or the tracing backend is unhealthy). Dependency checks are best-effort and never block the response.
 
-`watcher_heartbeat_seconds_ago` is the age of the watcher's liveness beacon — how recently the watcher process touched its heartbeat file. Uploads only drain (leave the inbox) while the watcher is running, so a `null`/growing value here means files will pile up in the inbox.
+`checks.watcher` is the producer lamp The-Mailroom reads (`live` / `stale` / `missing`; stale after 15s without a heartbeat). `watcher_heartbeat_seconds_ago` is the age of the watcher's liveness beacon. `inbox_pending` counts processable inbox documents (not `.meta` upload sidecars). `producer` / `review_resolve` / `inbox_upload` advertise the The-Mailroom contract (`GET /lookup`, `POST /review/{doc_id}/resolve`, `GET /documents/{doc_id}/source`, `POST /upload`). The API embeds the inbox watcher by default (`MAILROOM_EMBED_WATCHER=1`) so uploads drain without a second process; set `0` when a dedicated `python -m pipeline.watcher` already holds `watcher.lock`.
 
 ---
 
@@ -58,6 +86,10 @@ POST /upload
 ```
 
 Upload a document to the pipeline inbox. The watcher picks it up automatically and runs the pipeline — no new pipeline run needs to be initialized per upload; the inbox is the queue.
+
+The-Mailroom Observatory **Queue a document** ([PR #30](https://github.com/Exios66/The-Mailroom/pull/30))
+proxies `POST /api/inbox/enqueue` here as `POST /v1/upload` (same multipart
+fields, same **202**). Prefer `/v1/upload` for new clients.
 
 The uploaded file is written to the inbox and a small `<file>.meta` sidecar persists the upload metadata (the submitted `matter_id`, a tracking `upload_id`, upload time, size). The watcher reads the sidecar so the document is filed under the matter you submitted. `matter_id` is honored directly — it does **not** fall back to the filename heuristic when provided.
 
@@ -130,24 +162,79 @@ Auth-gated like the other management endpoints.
 
 ---
 
+### Lookup Document (REVIEW desk)
+
+```
+GET /lookup?doc_id=&trace_id=&filename=
+```
+
+Resolve a catalog (or manifest) row for The-Mailroom REVIEW proxy. Provide at
+least one query parameter. Preference order: `doc_id` → `trace_id` →
+`filename` (newest match).
+
+**Response:**
+```json
+{
+  "document": {
+    "doc_id": "…",
+    "matter_id": "MATTER-001",
+    "original_filename": "msa.pdf",
+    "stage": "review",
+    "doc_type": "contract",
+    "escalation_reason": "low_confidence",
+    "trace_id": "…"
+  }
+}
+```
+
+**Errors:** `400` (no query), `404` (not found).
+
+---
+
+### REVIEW Tray Queue
+
+```
+GET /review/queue
+```
+
+Lists parked `stage=review` documents (catalog + on-disk manifests) with the
+dispositions each item supports (`resume`, `record`, `requeue`, `complete`).
+
+---
+
 ### Resolve Human Review
 
 ```
 POST /review/{doc_id}/resolve
 ```
 
-Resolve a document that's been routed to human review.
+Resolve a document on the REVIEW / RECONSIDER siding. Accepts **JSON** (The-Mailroom
+proxy) or **form** (legacy clients).
 
 **Path Parameters:**
 | Parameter | Type | Description |
 |---|---|---|
 | `doc_id` | string | Document ID from the manifest |
 
-**Form Data:**
+**Body / Form fields:**
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `decision` | string | Yes | `approved` or `rejected` |
 | `notes` | string | No | Reviewer notes |
+| `disposition` | string | No | `resume` (default), `record`, `requeue`, or `complete` |
+| `doc_type` | string | No | Reroute classification (The-Mailroom REVIEW desk). Alias of `override_doc_type` |
+| `override_doc_type` | string | No | Legacy alias for `doc_type` |
+| `contract_subtype` / `doc_subclass` | string | No | Optional subtype overrides (stamped on inbox sidecar for `requeue`) |
+| `extracted_data` | object | For `complete` if none parked | Human-finished extraction payload. Optional when the parked manifest already has fields. |
+
+**Dispositions → bins:**
+| disposition | When | Bin / effect |
+|---|---|---|
+| `resume` | `decision=approved`, `stage=review` | Fresh extract under same `doc_id` → **archive** when gates pass; soft miss re-parks **review** (never auto-failed solely because HITL ran once). Class override written to manifest first. |
+| `resume` | `decision=rejected` | **failed** bin + catalog `stage=failed` |
+| `complete` | `decision=approved`, `stage=review` | **archive** with operator `extracted_data` (no specialist LLM). If the body omits it or sends `{}`, the parked manifest payload is used. |
+| `requeue` | source file locatable | Copy back to **inbox** (not failed); class override stamped on `.meta` sidecar |
+| `record` | any stage | Hash-chained audit + optional manifest note; **no bin move** |
 
 **Response:**
 ```json
@@ -155,14 +242,63 @@ Resolve a document that's been routed to human review.
     "status": "ok",
     "doc_id": "550e8400-e29b-41d4-a716-446655440000",
     "decision": "approved",
-    "notes": "Classification confirmed — proceed"
+    "disposition": "resume",
+    "notes": "Classification confirmed — proceed",
+    "class_override": {"doc_type": "insurance_claim", "doc_subclass": "pde"}
 }
 ```
 
 **Errors:**
-- `400`: Document not in review stage
-- `400`: Invalid decision value
-- `404`: Manifest not found
+- `400`: Invalid decision/disposition, or resume/complete on non-review stage
+- `404`: Manifest or source file not found
+- `409`: Approve/resume without classification (set `doc_type` / `override_doc_type` or requeue)
+
+Use the visualizer REVIEW desk buttons (Approve / Reject / Requeue + type/subtype
+selects) rather than hand-typed curls. The visualizer proxies through
+`MAILROOM_PIPELINE_URL` → this endpoint. Producer try-it-out: `http://localhost:8000/docs`.
+
+---
+
+### Parked Document Source (REVIEW viewer)
+
+```
+GET /documents/{doc_id}/source
+GET /documents/{doc_id}/source?download=1
+```
+
+The-Mailroom [PR #20](https://github.com/Exios66/The-Mailroom/pull/20) parked-file
+viewer. Default JSON feeds the REVIEW text pane; `download=1` streams original
+bytes ("Open original"). Also under `/v1/...`.
+
+**Response (JSON):**
+```json
+{
+  "status": "ok",
+  "doc_id": "…",
+  "filename": "msa.pdf",
+  "content_type": "application/pdf",
+  "text": "…extracted or transcribed text…",
+  "truncated": false,
+  "bytes": 20480,
+  "readable": true
+}
+```
+
+**Errors:** `404` (manifest or file missing).
+
+---
+
+### Analyze Full Audit DB
+
+```
+GET /audit?verify=true&recent=20
+```
+
+Summarize every row in the local audit log: event/actor histograms, per-doc
+hash-chain health, review-related event counts, and recent entries. CLI twin:
+`PYTHONPATH=src python src/scripts/analyze_audit_db.py`.
+
+Per-document chain (unchanged): `GET /audit/{doc_id}`.
 
 ---
 
@@ -300,7 +436,7 @@ Get pipeline-wide operational metrics.
 
 | Field | Description |
 |---|---|
-| `stuck_documents` | Documents in `processing` or `inbox` state for >15 minutes |
+| `stuck_documents` | Documents in `processing`, `inbox`, or `classified` state for >15 minutes |
 | `review_queue` | Documents awaiting human review |
 | `error_rates` | Per-doc-type breakdown: total, failed, and review counts |
 
@@ -365,8 +501,12 @@ All errors follow a consistent format:
 | Status | Meaning |
 |---|---|
 | `400` | Bad request — invalid input |
+| `401` | Missing / invalid bearer token (routes outside `/health`) |
 | `404` | Resource not found |
+| `413` | Upload exceeds `MAILROOM_MAX_UPLOAD_BYTES` |
+| `429` | Upload rate limit exceeded (`MAILROOM_UPLOAD_RATE` per 60 s window) |
 | `500` | Internal server error / database unavailable |
+| `503` | Ingestion paused / dependency unavailable |
 
 ---
 
@@ -381,14 +521,16 @@ When the API is running, visit:
 
 ## API Versioning
 
-The Mailroom API is currently **unversioned**. All endpoints are served from the root path (`/`) without a version prefix. This is acceptable while the API is internal and pre-1.0, but the following conventions apply:
+The Mailroom API is versioned under `/v1`. Unversioned routes remain as
+aliases during the deprecation window and share the same handlers, auth,
+and status codes.
 
 ### Versioning policy
 
 | Concern | Policy |
 |---|---|
-| **Current status** | Unversioned (pre-1.0), internal use only |
-| **Version prefix** | Planned: `/v1/` when the first breaking change ships |
+| **Current status** | `/v1` is the versioned surface; unversioned routes are deprecated |
+| **Version prefix** | `/v1/` |
 | **Backwards compatibility** | Breaking changes are grouped into a single release; the old route set is deprecated for one minor release before removal |
 | **Response evolution** | Additive fields in JSON responses are allowed within a version (consumers must ignore unknown fields) |
 | **Removal of fields** | Always a breaking change → new version |
@@ -396,23 +538,36 @@ The Mailroom API is currently **unversioned**. All endpoints are served from the
 
 ### Guidance for API consumers
 
-- Treat the API as unstable: pin to the Mailroom release you integrate against (see `CHANGELOG.md`).
+- Prefer `/v1/...` for all new integrations. Unversioned routes will be removed after the deprecation window (see `CHANGELOG.md`).
 - Do not depend on undocumented response fields — only fields documented in this reference are stable.
 - Breaking changes are announced in `CHANGELOG.md` under the "Breaking changes" section of the release.
+- Every management endpoint except `GET /health` and `GET /v1/health` requires `Authorization: Bearer $MAILROOM_API_TOKEN` (or a token from `MAILROOM_API_TOKENS`), including `GET /matters/{matter_id}` and `GET /v1/matters/{matter_id}`. `MAILROOM_API_TOKEN_REVOKED` subtracts retired keys.
 
-### Planned `/v1/` layout
-
-When versioning ships, routes will move under a prefix:
+### `/v1` layout
 
 ```
 GET  /v1/health
 POST /v1/upload
 GET  /v1/queue
+GET  /v1/lookup
+GET  /v1/review/queue
 POST /v1/review/{doc_id}/resolve
+GET  /v1/documents/{doc_id}/source
 GET  /v1/status/{doc_id}
 GET  /v1/matters/{matter_id}
+GET  /v1/audit
 GET  /v1/audit/{doc_id}
 GET  /v1/ops/status
+POST /v1/ops/sweep
+POST /v1/ops/resume
 ```
 
-The unversioned routes will continue to work during the deprecation window, then be removed.
+The unversioned routes (`GET /health`, `POST /upload`, …) continue to work during the deprecation window, then will be removed.
+
+**Operator UX:** prefer The-Mailroom Observatory / pixel REVIEW desk
+(Approve / Reject / Requeue, class/subtype selects, Open original) and
+Inbox **Queue a document** over typing these paths. The visualizer
+proxies through `MAILROOM_PIPELINE_URL` + `MAILROOM_PIPELINE_TOKEN` +
+`MAILROOM_PIPELINE_API_PREFIX=/v1`. For local producer try-it-out without
+the visualizer, use Swagger at `/docs`. Two-Space pair:
+[`deploy/space/PAIRING.md`](../deploy/space/PAIRING.md).

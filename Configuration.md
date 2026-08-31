@@ -6,13 +6,20 @@ This is the single source of truth for document classification, pipeline behavio
 
 ### Structure
 
+Top-level keys:
+
 ```yaml
-pipeline:
-  bins:                         # Filesystem paths (supports {base_dir} variable)
-  confidence:                   # Thresholds for routing decisions
-  doc_classes:                  # Document type definitions
-  file_extensions:              # Accepted file types
-  agents:                       # Per-agent model/provider configs
+pipeline:                      # bins + pdf_direct_chars_per_page
+llm_retry:                     # transient-failure retry tuning
+run_limits:                    # per-run deadline / token budget
+chunking:                      # chunked-extraction windows
+cost_models:                   # per-1M-token pricing for estimated_cost_usd
+confidence:                    # routing thresholds (high/low/retry/bands)
+field_scoring:                 # deterministic field-type-aware scorer
+vision:                        # additive page-image ingestion
+doc_classes:                   # document type definitions
+file_extensions:               # accepted file types
+agents:                        # per-agent model/provider configs
 ```
 
 ### `pipeline.bins`
@@ -37,17 +44,27 @@ Controls the branching logic in `graph/routing.py`. Tunable without code changes
 
 | Key | Default | Description |
 |---|---|---|
-| `high` | 0.95 | Classification confidence ≥ this auto-continues to extraction; the band `[low, high)` is "classified but not clearly confident" → human review |
-| `low` | 0.70 | Below this: retry once; still below after retry → human review |
-| `retry_max` | 1 | Maximum retries before escalating to human review |
-| `conflict_threshold` | 0.3 | Extraction confidence gap below this → potential conflict → Boss |
+| `high` | 0.97 (global fallback) | Classification/extraction confidence ≥ this auto-continues; per-class overrides apply after `doc_type` is known |
+| `low` | 0.88 (global fallback) | Below this: retry while `attempts <= retry_max`, then human review |
+| `retry_max` | 2 | Maximum classify/extract retries before escalating to human review |
+| `judge_band_high` | 0.95 (global) | Lane B completeness-judge gate: `low <= extraction_confidence < judge_band_high` fires `judge_verify` |
+| `arbiter_retry_max` | 2 | Max arbiter-approved re-extract loops (approval-inclusive) |
+| `judge_max_passes` | 3 | `1 + arbiter_retry_max` — one completeness judge per extraction attempt |
+| `conflict_threshold` | 0.3 | **Unused routing knob** (kept for config-file compatibility). Matter conflicts escalate via deterministic same-class field comparison in `graph/build_graph.py:_detect_conflict`, not an extraction-confidence gap. |
+| `by_class` | (severity map) | Per-class `high` / `low` / `judge_band_high` for critical contracts/mergers/insurance, high compliance, elevated corporate, standard correspondence |
 
 ```yaml
 confidence:
-  high: 0.95
-  low: 0.70
-  retry_max: 1
-  conflict_threshold: 0.3
+  high: 0.97
+  low: 0.88
+  retry_max: 2
+  judge_band_high: 0.95
+  arbiter_retry_max: 2
+  judge_max_passes: 3
+  conflict_threshold: 0.3  # unused; conflicts are field-value comparison
+  by_class:
+    contract: { severity: critical, high: 0.98, low: 0.90, judge_band_high: 0.97 }
+    # … merger_agreement, insurance_claim, compliance_filing, corporate_record, correspondence
 ```
 
 ### `doc_classes`
@@ -87,28 +104,23 @@ doc_classes:
     specialist: corporate_records_specialist
     description: "Bylaws, resolutions, board minutes, cap table entries, incorporation docs"
 
-  - key: due_diligence
-    label: "Due Diligence"
-    schema: DueDiligenceExtraction
-    specialist: due_diligence_specialist
-    description: "Checklists, disclosure schedules, diligence memos, risk assessments"
-
   - key: correspondence
     label: "Correspondence"
     schema: CorrespondenceExtraction
     specialist: correspondence_specialist
-    description: "Letters, emails, memos, notices between parties or with regulators"
+    description: "Letters, emails, memos, notices, demand letters, press releases, meeting requests"
     field_types:
       sender: name
       recipient: name
       additional_recipients: entity_list
       communication_type: name
       communication_date: date
-      key_points: entity_list
       demand_amount: money
       action_items: entity_list
       urgency: name
-      referenced_communications: entity_list
+      intent: name
+      subject_matter: free_text
+      keywords: entity_list:name
 
   - key: compliance_filing
     label: "Compliance Filing"
@@ -116,12 +128,17 @@ doc_classes:
     specialist: compliance_specialist
     description: "SEC filings, state registrations, regulatory submissions, annual reports"
 
-  - key: court_opinion
-    label: "Court Opinion"
-    schema: CourtOpinionExtraction
-    specialist: court_opinions_specialist
-    description: "Judicial opinions and orders: published decisions, memorandum opinions, rulings by federal and state courts"
+  - key: insurance_claim
+    label: "Insurance Claim"
+    schema: InsuranceClaimExtraction
+    specialist: insurance_claims_specialist
+    description: "FNOL forms, adjuster reports, demand packages, coverage determinations, denial letters"
 ```
+
+> `merger_agreement` (MAUD) is a sixth live class: it reuses `ContractExtraction`
+> and the `contracts_specialist`, and its `field_types` mirror `contract`'s
+> (see `src/config/taxonomy.yaml`). The two labels are distinct classes, not
+> interchangeable.
 
 ### `field_scoring`
 
@@ -191,6 +208,14 @@ file_extensions:
   - .pdf
   - .docx
   - .md
+  - .jpg
+  - .jpeg
+  - .png
+  - .gif
+  - .bmp
+  - .webp
+  - .tiff
+  - .tif
 ```
 
 ### `agents`
@@ -210,17 +235,17 @@ Per-agent model and provider configuration. This is where agent-by-agent local m
 agents:
   sorter:
     provider: openrouter
-    model: openai/gpt-4o
+    model: qwen/qwen3.7-flash
     temperature: 0.1
     max_tokens: 2048
 
   contracts_specialist:
     provider: openrouter
-    model: openai/gpt-4o
+    model: qwen/qwen3.7-flash
     temperature: 0.1
-    max_tokens: 4096
+    max_tokens: 8192
 
-  # ... (one entry per agent; includes pdf_transcriber and judge)
+  # ... (one entry per agent; includes pdf_transcriber, image_extractor and judge)
 ```
 
 ### `llm_retry`
@@ -229,9 +254,10 @@ Transient-failure retry for LLM calls (`llm/retry.py`). Retries only connection 
 
 | Field | Default | Description |
 |---|---|---|
-| `max_attempts` | 3 | Max attempts including the first |
+| `max_attempts` | 5 | Max attempts including the first |
 | `base_delay` | 1.0 | Initial backoff seconds (doubles per attempt) |
-| `max_delay` | 30.0 | Backoff ceiling in seconds |
+| `rate_limit_base_delay` | 8.0 | Initial backoff for 429 / rate-limit responses |
+| `max_delay` | 60.0 | Backoff ceiling in seconds |
 | `jitter` | 0.3 | Random jitter fraction applied to each delay |
 
 ### `pipeline.pdf_direct_chars_per_page`
@@ -253,30 +279,54 @@ See `.env.example` for the complete list:
 | `GENERIC_API_KEY` | No | — | Generic provider API key |
 | `GENERIC_BASE_URL` | No | — | Generic provider base URL |
 | `DATABASE_URL` | No | `sqlite+aiosqlite:///<MAILROOM_BASE_DIR>/mailroom.db` | Async database URL. SQLite by default; set a Postgres URL to switch |
-| `MAILROOM_BASE_DIR` | No | `./data` | Pipeline filesystem root (also where SQLite files live) |
+| `MAILROOM_BASE_DIR` | No | `./data` | Pipeline filesystem root (also where SQLite + `warehouse/` Parquet files live) |
+| `MAILROOM_WAREHOUSE_EXPORT` | No | `auto` | After `archived`/`failed`, append rows to `data/warehouse/documents_YYYY-MM-DD.parquet` + matching audit file. `auto` = on when pyarrow is installed; `1`/`0` to force. Backfill: `scripts/export_warehouse.py`. |
 | `OBSERVABILITY_PROVIDER` | No | `auto` | Tracing backend: `auto` \| `langfuse` \| `braintrust` \| `phoenix` \| `none`. `auto` = Langfuse if key → Braintrust if key → local Arize Phoenix (cost-free) → `none` |
+| `OBSERVABILITY_ENVIRONMENT` | No | entrypoint default (`live`/`pilot`/`misc`/`mock`) | Environment label copied onto every Langfuse observation |
+| `LANGFUSE_PUBLIC_KEY` | No | `pk-lf-local` | Langfuse public key |
+| `LANGFUSE_SECRET_KEY` | No | — | Langfuse secret key (present ⇒ `auto` picks Langfuse) |
+| `LANGFUSE_HOST` | No | `http://localhost:3000` | Langfuse server URL (`LANGFUSE_BASE_URL` accepted as alias) |
+| `LANGFUSE_FLUSH_AT` | No | SDK default `512` | Max queued events before the background exporter sends a batch. Do not set to `1` globally (API stampede). Short-lived jobs still MUST `flush()` before exit |
+| `LANGFUSE_FLUSH_INTERVAL` | No | SDK default `5` (seconds) | Max seconds the background exporter waits before sending a batch |
+| `LANGFUSE_RELEASE` | No | `mailroom@<pkg version>` | Release/version label on every observation |
+| `LANGFUSE_TIMEOUT` | No | SDK default | HTTP timeout (seconds) for the Langfuse client |
+| `LANGFUSE_SAMPLE_RATE` | No | `1.0` | Trace sampling rate (`0`–`1`) |
+| `MAILROOM_TRACE_USER_ID` | No | — | Optional Langfuse `user_id` propagated onto every `document-pipeline` trace |
 | `LOG_LEVEL` | No | `INFO` | Structured log level (`DEBUG`, `INFO`, `WARNING`, ...) |
 | `LOG_FORMAT` | No | `pretty` | Log renderer: `pretty` (console) or `json` (machine-readable) |
 | `LOG_FILE` | No | — | Optional rotating file sink: every structlog event is appended here as a JSON line (audit item 10.3 — no unbounded log files) |
 | `LOG_MAX_BYTES` | No | `10485760` | Rotation size per log file (10 MB default) |
 | `LOG_BACKUP_COUNT` | No | `5` | Rotated log files kept |
-| `LANGFUSE_PUBLIC_KEY` | No | `pk-lf-local` | Langfuse public key |
-| `LANGFUSE_SECRET_KEY` | No | — | Langfuse secret key (present ⇒ `auto` picks Langfuse) |
-| `LANGFUSE_HOST` | No | `http://localhost:3000` | Langfuse server URL (`LANGFUSE_BASE_URL` accepted as alias) |
 | `BRAINTRUST_API_KEY` | No | — | Braintrust API key (present ⇒ `auto` picks Braintrust) |
 | `BRAINTRUST_PROJECT` | No | `mailroom` | Braintrust project name |
 | `PHOENIX_TRACING` | No | `enabled` | Enable the local Arize Phoenix OTel backend (default fallback in `auto`) |
 | `PHOENIX_ENDPOINT` | No | `http://localhost:6006/v1/traces` | Phoenix OTLP HTTP endpoint |
 | `PHOENIX_SERVICE_NAME` | No | `mailroom` | OTel service name |
 | `PHOENIX_PROJECT` | No | `mailroom` | Phoenix openinference project name |
-| `MAILROOM_CHECKPOINTER` | No | `memory` | LangGraph checkpointer backend: `memory` (MemorySaver default — stateless design, review resume re-invokes from the manifest) or `sqlite` (on-disk SqliteSaver at `<MAILROOM_BASE_DIR>/checkpoints.db`, for debugging/resume-across-restart experiments) |
-| `MAILROOM_JUDGE_VERIFY` | No | `on` | Kill-switch for the judge-verify exception lane (KANBAN-063): set `off`/`false`/`0`/`no` to skip gated completeness verification entirely. When on, the lane fires only on grounded extractions landing in the ambiguous band (`low <= confidence < judge_band_high`, default 0.85) — clean high-confidence extractions cost zero added judge calls |
+| `MAILROOM_CHECKPOINTER` | No | `memory` | LangGraph checkpointer backend: `memory` (MemorySaver default — process-level compiled graph so `interrupt()` HITL can resume in-process; review bin is the durable park, with extract-invoke fallback if the checkpoint is gone) or `sqlite` (on-disk SqliteSaver at `<MAILROOM_BASE_DIR>/checkpoints.db`, for debugging/resume-across-restart experiments) |
+| `MAILROOM_JUDGE_VERIFY` | No | `on` | Kill-switch for the judge-verify exception lane (KANBAN-063): set `off`/`false`/`0`/`no` to skip gated completeness verification entirely. When on, the lane fires on ANY extraction landing in the ambiguous band (`low <= confidence < judge_band_high`, effective default 0.95 from the `confidence:` config, per-class overrides apply) — clean high-confidence extractions cost zero added judge calls. Not ground-truth-gated: it guards extraction confidence, not whether a run is a pilot |
 | `MAILROOM_BASE_DIR` | No | `./data` | Pipeline filesystem root (also where SQLite files live) |
-| `WATCHER_POLL_INTERVAL_SECONDS` | No | `2` | Watcher poll interval |
+| `WATCHER_POLL_INTERVAL_SECONDS` | No | `1` | Inbox rescan interval (seconds) |
+| `MAILROOM_EMBED_WATCHER` | No | on (off under pytest) | API lifespan starts the inbox watcher. Set `0` when a dedicated `python -m pipeline.watcher` holds `watcher.lock` |
+| `MAILROOM_API_TOKEN` | Off-loopback yes | — | Bearer token for every route except `/health`. The-Mailroom `MAILROOM_PIPELINE_TOKEN` must match. |
+| `MAILROOM_API_TOKENS` | No | — | Additional live bearer tokens as CSV (e.g. `current-key,next-key`) — unioned with `MAILROOM_API_TOKEN` for rotation windows |
+| `MAILROOM_API_TOKEN_REVOKED` | No | — | Revoked tokens as CSV; subtracted from the live set so a rotated key stops working immediately |
+| `MAILROOM_MAX_UPLOAD_BYTES` | No | `52428800` (50 MB) | `POST /v1/upload` size cap |
+| `MAILROOM_UPLOAD_RATE` | No | `20` | Uploads allowed per 60 s window |
+| `MAILROOM_API_HOST` | No | `127.0.0.1` | Bind address. `0.0.0.0` requires a live token. Container/Space images set this. |
+| `MAILROOM_API_PORT` | No | `8000` (image: `7860`) | Image/local listen port. When the platform injects `PORT` (Railway / Fly / Render / Heroku), **`PORT` wins** so the edge proxy can reach the process. |
+
+The-Mailroom (not this process) reads `MAILROOM_PIPELINE_URL`,
+`MAILROOM_PIPELINE_TOKEN`, and `MAILROOM_PIPELINE_API_PREFIX=/v1`. A Space
+Observatory must use the public producer Space URL — see
+[`deploy/space/PAIRING.md`](../deploy/space/PAIRING.md).
+| `WATCHER_STALE_SECONDS` | No | `15` | `/health` `checks.watcher` lamp: heartbeat older than this is `stale` |
 | `OPS_MONITOR_INTERVAL_SECONDS` | No | `300` | Ops monitor sweep interval |
 | `MAILROOM_VISION_ENABLED` | No | `true` | Enable/disable vision ingestion (overrides `vision.enabled` in taxonomy.yaml) |
 | `MAILROOM_VISION_MAX_PAGES` | No | `10` | Max PDF pages to render as images (0 = all pages; overrides `vision.max_pages`) |
 | `MAILROOM_VISION_DPI` | No | `150` | Render DPI for page images (overrides `vision.dpi`) |
+| `MAILROOM_PILOT_COST_ABORT` | No | `2.00` (HF pilot) / `0.20` (committed-sample `run_pilot.py`) | Cumulative USD cap; abort the pilot when exceeded |
+| `MAILROOM_DOCCLASS_PROMPTS` | No | off | Opt-in KANBAN-090 docclass prompt arm (`1`/`true`/`yes`/`on`). Runtime fetches `mailroom-docclass-<key>` with the in-repo append as fallback; production `mailroom-<agent>` templates are unchanged. `run_hf_pilot.py --docclass` sets this. |
 
 ## Provider Configuration
 
@@ -340,3 +390,22 @@ PYTHONPATH=src python src/scripts/cutover.py --validate --agent sorter
 ```
 
 See [Local Models](local-models.md) for the full cutover guide.
+
+## Environment variables
+
+The committed template [`.env.example`](../.env.example) is the authoritative
+knob list (copy to `.env` at the repo root). The full per-provider /
+per-trace-sink configuration guide — covering THIS repo and
+llm-entity-extraction together, including the Modal-vLLM flip and the shared
+cross-repo contract — lives in the sibling repo:
+[`docs/configuration.md`](https://github.com/Exios66/llm-entity-extraction/blob/main/docs/configuration.md).
+
+Quick orientation:
+
+| Group | Knobs |
+|---|---|
+| LLM provider | `DEFAULT_PROVIDER`, `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `OLLAMA_BASE_URL`, `VLLM_BASE_URL`, `VLLM_API_KEY`, `GENERIC_API_KEY`, `GENERIC_BASE_URL` |
+| Trace sinks | `OBSERVABILITY_PROVIDER`, `OBSERVABILITY_ENVIRONMENT`, `LANGFUSE_*`, `BRAINTRUST_*`, `PHOENIX_*` |
+| Pipeline & API | `MAILROOM_*`, `WATCHER_*`, `OPS_MONITOR_INTERVAL_SECONDS`, `DATABASE_URL` |
+| Logging | `LOG_LEVEL`, `LOG_FORMAT`, `LOG_FILE`, `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` |
+| LegalBench | `LEGALBENCH_EXPERIMENT_LOG`, `LEGALBENCH_SIBLING_REPO` |

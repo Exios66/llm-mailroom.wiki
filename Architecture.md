@@ -13,7 +13,7 @@ flowchart TD
     START([START]) --> INGEST
     START -. "resume: manifest shows extraction done" .-> EXTRACT
 
-    INGEST["ingest-document<br/>claim file, read text, create manifest"]
+    INGEST["ingest-document<br/>claim file, read text, normalize-intake, create manifest"]
     CLASSIFY["classify-document<br/>SorterAgent"]
     RETRY_CLASS["classify-document (retry)<br/>SorterAgent re-evaluation"]
     REVIEW_CLASS["classify-document (reviewer)<br/>SorterReviewAgent second opinion<br/>(KANBAN-062 Lane A)"]
@@ -23,7 +23,7 @@ flowchart TD
     ARBITER["arbitrate-verdict<br/>ArbiterAgent (KANBAN-063 Lane B)"]
     BOSS["adjudicate-conflict<br/>BossAgent"]
     REVIEW["route-for-review<br/>review bin (human)"]
-    REPORT["compile-report<br/>ReporterAgent"]
+    REPORT["compile-report<br/>(procedural)"]
     CATALOG["write-catalog<br/>SQLite documents + matters"]
     ARCHIVE["archive-document<br/>archivist + hash-chained audit log"]
     FAILED["FAILED"]
@@ -32,6 +32,7 @@ flowchart TD
     INGEST --> CLASSIFY
 
     CLASSIFY -- "confidence >= high" --> EXTRACT
+    CLASSIFY -- "GT class miss (even at 0.99)" --> REVIEW_CLASS
     CLASSIFY -- "low <= confidence < high" --> REVIEW
     CLASSIFY -- "confidence < low, attempts <= retry_max" --> RETRY_CLASS
     CLASSIFY -- "unknown type / still low after retries" --> REVIEW
@@ -40,12 +41,12 @@ flowchart TD
     RETRY_CLASS -- "medium band exhausted (agent review)" --> REVIEW_CLASS
     RETRY_CLASS -- "medium or still low confidence" --> REVIEW
     REVIEW_CLASS -- "high-confidence reviewer verdict" --> EXTRACT
-    REVIEW_CLASS -- "anything else" --> REVIEW
+    REVIEW_CLASS -- "reviewer still wrong vs GT / anything else" --> REVIEW
 
     EXTRACT -- "no conflict, judge gate off/skip" --> REPORT
-    EXTRACT -- "low confidence, attempts <= retry_max" --> RETRY_EXTRACT
+    EXTRACT -- "hollow payload or expected-field coverage < low" --> RETRY_EXTRACT
     EXTRACT -- "conflict detected" --> BOSS
-    EXTRACT -- "judge gate fires (grounded run)" --> JUDGE
+    EXTRACT -- "judge gate fires (ambiguous band)" --> JUDGE
     EXTRACT -- "still low confidence" --> REVIEW
     EXTRACT -. "transient error, per-node budget left" .-> EXTRACT
     RETRY_EXTRACT -- "confidence >= low" --> REPORT
@@ -61,7 +62,8 @@ flowchart TD
     REVIEW -- "approved" --> REPORT
     REVIEW -- "rejected" --> FAILED --> ENDX
 
-    REPORT --> CATALOG --> ARCHIVE --> ENDX
+    REPORT -- "ok" --> CATALOG --> ARCHIVE --> ENDX
+    REPORT -- "compile failed" --> REVIEW
 ```
 
 ### Hierarchical organization
@@ -80,9 +82,9 @@ flowchart LR
 
     subgraph AGENTS["Agent layer (agents/) — LLM specialists"]
         SORTER["SorterAgent"]
-        SPEC["7 specialists<br/>contracts, corporate records,<br/>due diligence, correspondence,<br/>compliance, court opinions, insurance claims"]
+        SPEC["5 specialists + merger via contracts<br/>corporate, correspondence,<br/>compliance, insurance"]
         BOSS["BossAgent"]
-        REPORTER["ReporterAgent"]
+        REPORTER["compile_report<br/>(procedural)"]
         PDF["PDFTranscriber / ImageExtractor<br/>(procedural)"]
         JUDGE["JudgeAgent<br/>(offline evaluators)"]
     end
@@ -120,7 +122,7 @@ flowchart LR
 ### Watcher (`pipeline/watcher.py`)
 - Uses `watchdog` to monitor `/pipeline/inbox/` for new files
 - Debounces file events to avoid double-processing
-- Claims files via atomic `os.rename` into `/pipeline/processing/<worker_id>/`
+- Claims files via atomic `shutil.move` (via `pipeline/bins.py:claim_file`) into `/pipeline/processing/<worker_id>/`
 - Spawns a LangGraph run per document in a daemon thread
 
 ### LangGraph Engine (`graph/build_graph.py`)
@@ -131,9 +133,12 @@ flowchart LR
   `retry_extract`, `judge_verify` + `arbiter` (gated completeness
   verification + arbitration — KANBAN-063 Lane B), `human_review`,
   `boss_escalation`, `compile_report`, `catalog_write`, `archive`
-- MemorySaver by default (stateless design: human-review resume re-invokes
-  the graph from the manifest); opt back into on-disk `SqliteSaver`
-  (`data/checkpoints.db`) via `MAILROOM_CHECKPOINTER=sqlite`
+- MemorySaver by default, held on a **process-level compiled graph** so
+  `interrupt()` HITL can `Command(resume=...)` in the same process (the API
+  embeds the watcher). The filesystem review bin remains the durable park
+  across process restart; `resume_from_review` falls back to a fresh extract
+  invoke when the checkpoint is gone. Opt into on-disk `SqliteSaver`
+  (`data/checkpoints.db`) via `MAILROOM_CHECKPOINTER=sqlite`.
 
 ### LLM Client (`llm/client.py`, `llm/providers.py`, `llm/retry.py`, `llm/prompts.py`)
 - Thin OpenAI-compatible wrapper
@@ -155,8 +160,9 @@ flowchart LR
 - Four interchangeable tracing backends: **Langfuse**, **Braintrust**, the local cost-free **Arize Phoenix**, and `none`
 - Selected via `OBSERVABILITY_PROVIDER` env (`auto` | `langfuse` | `braintrust` | `phoenix` | `none`); `auto` = Langfuse if key → Braintrust if key → local Phoenix → `none` (aligned with llm-entity-extraction's resolution chain — tracing never silently turns off)
 - Every LLM call is auto-traced: `llm/client.py:get_llm` wraps the OpenAI client (`langfuse.openai` patch or `braintrust.wrap_openai`), capturing prompt, response, tokens, latency
-- One trace per document (`pipeline_trace`), one span per node (`traced_node`), `session_id = matter_id` (or a run-scoped session for pilot runs), deterministic trace ids seeded from filenames
-- **Scores** (`observability/scores.py`): every run emits self-evident scores (`parse_error`, `schema_valid`, `stage_completed`, confidences); pilot runs add ground-truth scores (class/stage correctness, calibration error, `expected_field_presence`); score configs auto-created via `ensure_score_configs()`
+- One trace per document (`pipeline_trace`, root type **chain**), typed child observations via `traced_node` / `observation()` (agent / evaluator / retriever / span / generation — never a generic span when a more specific type fits), `session_id = matter_id` (or a run-scoped session for pilot runs), deterministic trace ids seeded from filenames, optional `MAILROOM_TRACE_USER_ID`
+- **Batching**: the Langfuse SDK queues events and a background exporter sends them (`LANGFUSE_FLUSH_AT` / `LANGFUSE_FLUSH_INTERVAL`, SDK defaults 512 / 5s). Long-running services rely on that exporter; short-lived scripts (`run_pilot.py`, `run_hf_pilot.py`, LegalBench, quality judges) call `ensure_process_tracing()` so atexit runs `flush()` then `shutdown()`. Every `run_pipeline` also flushes in `finally`. Do not set `LANGFUSE_FLUSH_AT=1` globally.
+- **Scores** (`observability/scores.py`): every run emits self-evident scores (`parse_error`, `schema_valid`, `stage_completed`, `success_rate` first-pass STP, confidences); pilot runs add ground-truth scores (class/stage correctness, calibration error, `expected_field_presence`); score configs auto-created via `ensure_score_configs()`
 - **Run-log mirroring** (`scripts/sync_langfuse_logs.py`): fetch traces (with observations + scores) into `data/langfuse_logs/<run>/` for offline analysis
 - Graceful noop fallback when no backend/keys are configured — pipeline runs unchanged
 
@@ -171,26 +177,40 @@ flowchart LR
 Document lands in `/pipeline/inbox/`. Watcher detects it, claims it atomically to `/pipeline/processing/<worker_id>/`. Manifest is created with `PipelineStage.PROCESSING`. PDFs are transcribed by `PDFTranscriber` — text-based PDFs directly (no LLM), scanned/garbled PDFs via an LLM markdown pass (`pipeline.pdf_direct_chars_per_page` controls the threshold). When the input agents' models are vision-capable (`vision:` config in `taxonomy.yaml` — Qwen etc.), PDFs are also rendered page-by-page to image data-URIs (`llm/vision.py`) and sent to the sorter/specialist prompts as multimodal `image_url` content, capped by `vision.max_pages`; if the pipeline is vision-capable the expensive LLM transcription pass is skipped for scanned PDFs (the page images carry the content) while `doc_text` is still stored for text-only paths/audit.
 
 ### 2. Classify (Sorter)
-LLM call: reads document text, determines `doc_type` (contract,
-corporate_record, due_diligence, correspondence, compliance_filing,
-court_opinion, insurance_claim) and confidence score.
+LLM call: reads document text, determines `doc_type` and confidence.
+Live extractable classes are `contract`, `merger_agreement`, `corporate_record`,
+`correspondence`, `compliance_filing`, `insurance_claim`. `merger_agreement`
+is the MAUD class (agreement and plan of merger); `contract` is the CUAD
+commercial-contract class — they are not interchangeable. The sorter schema
+also allows the
+routing token `unknown` (not a taxonomy class, not a specialist) for court
+opinions, due-diligence memos, and anything that does not fit a live class.
+`unknown` / retired / hallucinated labels are preserved — they are never
+remapped onto correspondence — and `after_classify` parks them for human
+review regardless of confidence. Parse-error is the only remaining
+correspondence default, and it is explicitly low-confidence (0.3) so the
+retry budget still fires.
 
 ### 3. Confidence Check
 Conditional edge routing (`graph/routing.py`, thresholds from `confidence:` in `taxonomy.yaml`):
-- **Confidence >= `high` (0.95)**: clearly matches one class → straight to extraction
-- **`low` (0.70) <= Confidence < `high` (0.95)**: classified but not clearly confident (e.g. multi-topic/ambiguous documents whose form still fits a class) → route to `/review/` (human) instead of silently archiving
-- **Confidence < `low`**: retry (`retry_classify`) while `attempts <= retry_max`
-- **Still low after retry / unknown doc type**: route to `/review/` (human)
+- **Unknown / retired / empty `doc_type`**: human review immediately (never extract)
+- **Confidence >= `high` (0.97 global; per-class `by_class` overrides — e.g. contract/merger/insurance 0.98, correspondence 0.95)** on a live class: straight to extraction
+- **`low` (0.88 global) <= Confidence < `high`**: one `retry_classify`, then Lane A (`review_classify`) if still medium
+- **Confidence < `low`**: retry (`retry_classify`) while `attempts <= retry_max`, then human review
+- **Lane A reviewer** may also emit `unknown`; `after_review_classify` only extracts a live taxonomy class at high confidence
 
 ### 4. Extract (Specialist)
-Dynamic dispatch to the matching specialist agent based on `doc_type`. Each specialist:
-- Has its own system prompt/personality
-- Uses structured JSON output against a Pydantic schema
-- Returns extraction data + confidence score
+Dynamic dispatch to the matching specialist for a **live taxonomy class**.
+Graph construction asserts dispatch keys == taxonomy keys; an unmapped
+`specialist:` name fails fast. A non-taxonomy type that nevertheless reaches
+extract (defense in depth) returns `{_unsupported: True}` and
+`after_extraction` parks it for human review **without** `retry_extract`.
 
 ### 5. Extraction Confidence Check
-Same three-way branch as classification, plus a fourth path:
+Same three-way branch as classification, plus:
+- **Unsupported / non-taxonomy type**: human review, no retry
 - **Conflict with existing matter data**: route to Boss escalation
+- **Schema invalid**: retry once, then human review
 - **Low confidence**: retry → still low → human review
 - **High confidence**: proceed to report compilation
 
@@ -210,13 +230,13 @@ Writes document and matter records to the database (best-effort — pipeline con
 
 | Node | Agent | Purpose |
 |---|---|---|
-| `ingest` | — | Read file, create manifest, move to processing |
+| `ingest` | Intake clerk (procedural) | Read file, deterministic `normalize-intake`, create manifest, move to processing |
 | `classify` | Sorter | Determine doc_type + confidence |
 | `retry_classify` | Sorter | Re-classify with alternate prompt |
 | `review_classify` | Sorter Reviewer | Agent second opinion when the medium band is exhausted (KANBAN-062) |
 | `extract` | Specialist | Extract structured data per doc-type |
 | `retry_extract` | Specialist | Re-extract with context from prior attempt |
-| `judge_verify` | Judge (in-graph) | Gated completeness verification of grounded extractions (KANBAN-063) |
+| `judge_verify` | Judge (in-graph) | Gated completeness verification of any extraction landing in the ambiguous band (KANBAN-063) |
 | `arbiter` | Arbiter | Adjudicate partial/incomplete judge verdicts (KANBAN-063) |
 | `human_review` | — | Pause for human decision |
 | `boss_escalation` | Boss (in-graph) | Adjudicate conflicts |
@@ -227,21 +247,25 @@ Writes document and matter records to the database (best-effort — pipeline con
 ## Conditional Edges
 
 ```
-classify ─┬─ confidence >= high ──────▶ extract
-          ├─ low <= conf < high ─────▶ human_review
+classify ─┬─ unknown / retired type ──▶ human_review
+          ├─ confidence >= high ──────▶ extract
+          ├─ low <= conf < high ─────▶ retry_classify
           ├─ attempts <= retry_max ──▶ retry_classify
           └─ otherwise ──────────────▶ human_review
 
-retry_classify ─┬─ confidence >= high ────────────▶ extract
+retry_classify ─┬─ transient (budget left) ───────▶ retry_classify
+                ├─ unknown / retired type ────────▶ human_review
+                ├─ confidence >= high ────────────▶ extract
                 ├─ medium band exhausted (Lane A) ─▶ review_classify
-                └─ medium or still low ────────────▶ human_review
+                └─ still low ─────────────────────▶ human_review
 
-review_classify ─┬─ high-confidence reviewer verdict ─▶ extract
-                 └─ anything else ────────────────────▶ human_review
+review_classify ─┬─ high-confidence live class ─▶ extract
+                 └─ unknown / unsure / else ────▶ human_review
 
-extract ─┬─ no conflict, judge gate off/skip ──▶ compile_report
+extract ─┬─ unsupported / non-taxonomy type ─▶ human_review (no retry)
+         ├─ no conflict, judge gate off/skip ──▶ compile_report
          ├─ conflict detected ─────────────────▶ boss_escalation
-         ├─ judge gate fires (grounded run) ───▶ judge_verify
+         ├─ judge gate fires (ambiguous band) ─▶ judge_verify
          ├─ attempts <= retry_max ─────────────▶ retry_extract
          └─ otherwise ─────────────────────────▶ human_review
 
@@ -249,25 +273,30 @@ judge_verify ─┬─ complete or skipped ────▶ compile_report
               ├─ partial / incomplete ───▶ arbiter
               └─ hard failure ───────────▶ human_review
 
-arbiter ─┬─ verdict stands ─────────▶ compile_report
+arbiter ─┬─ transient (budget left) ─▶ arbiter
+         ├─ verdict stands ─────────▶ compile_report
          ├─ re-extraction ordered ──▶ retry_extract
          └─ unresolvable ───────────▶ human_review
 
-boss_escalation ─┬─ approved ─▶ compile_report
+boss_escalation ─┬─ transient (budget left) ─▶ boss_escalation
+                 ├─ approved ─▶ compile_report
                  └─ review ───▶ human_review
 
-human_review ─┬─ approved ─▶ compile_report
+human_review ─┬─ interrupt() pause (file parked in review/)
+              ├─ approved ─▶ extract (fresh fields)
               └─ rejected ─▶ END (failed)
 ```
 
 ## Checkpointing
 
 LangGraph checkpoints the full state after each node. The checkpointer is
-**MemorySaver by default** (`graph/build_graph.py:_build_checkpointer()`) —
-the pipeline is deliberately stateless across restarts because human-review
-resume re-invokes the graph fresh from the document manifest (this also kills
-the unbounded per-doc checkpoint growth a persistent saver accumulates). Set
-`MAILROOM_CHECKPOINTER=sqlite` to opt back into the on-disk SqliteSaver at
+**MemorySaver by default**, held on a process-level compiled graph so
+`human_review_node` can pause with LangGraph `interrupt()` and resume with
+`Command(resume={"decision": "approved"})` without losing the thread. The
+filesystem review bin is still the durable park: after a process restart
+the MemorySaver is empty and `resume_from_review` re-invokes from extract
+using the manifest (this also keeps per-doc checkpoint growth bounded).
+Set `MAILROOM_CHECKPOINTER=sqlite` to opt into the on-disk SqliteSaver at
 `data/checkpoints.db` for debugging/resume-across-restart experiments.
 
 ## Audit Trail
@@ -285,7 +314,7 @@ Every state transition writes an `AuditLogEntry` to the database. Each entry:
 
 Before any LLM judge runs, grounded extractions are scored deterministically by `observability/field_scoring.py` — a field-type-aware scorer that is cheap, reproducible, and costs no API calls. Each field is compared according to its type (`doc_classes[].field_types` in `taxonomy.yaml`): `id`/`date`/`money` are parsed and normalized then exact-matched (a one-day-off date scores 0, not 0.95); `name` uses Jaro-Winkler + token-set ratio over normalized text (uppercase, punctuation/suffix-stripped); `free_text` uses SQuAD-style token F1; `entity_list` fields use optimal bipartite matching (scipy Hungarian) with precision/recall/F1, so reordered lists score correctly. An optional sentence-transformers embedding cosine similarity rescues lexically-distant-but-semantically-equal name/free-text fields below `embedding_rescue_below`.
 
-Judge escalation is gated by **per-field-type bands** (`field_scoring.type_bands`), calibrated by `scripts/calibrate_field_scoring.py` against labeled ground truth: date/id are `never` (decisive both ways), money/free_text have calibrated numeric cutoffs, and name/entity-list trust only perfect scores (`[0.5, 1.0]`) — near-misses escalate to the LLM judge because Jaro-Winkler/token-set are typo-tolerant by design. `observability/langfuse_field_scoring.py` attaches `extraction_field_score`, `extraction_overall_score`, `extraction_needs_judge_review`, `entity_list_precision`, and `entity_list_recall` to the document trace, and on grounded runs `graph/build_graph.py` suppresses the `pipeline-result` generation entirely when the verdict is unambiguous — saving both LLM-as-judge evaluator calls.
+Judge escalation is gated by **per-field-type bands** (`field_scoring.type_bands`), calibrated by `scripts/calibrate_field_scoring.py` against labeled ground truth: date/id are `never` (decisive both ways), money/free_text have calibrated numeric cutoffs, and name/entity-list trust only perfect scores (`[0.5, 1.0]`) — near-misses escalate to the LLM judge because Jaro-Winkler/token-set are typo-tolerant by design. `observability/langfuse_field_scoring.py` attaches `extraction_field_score`, `extraction_overall_score`, `extraction_needs_judge_review`, `entity_list_precision`, `entity_list_recall`, and — when CUAD presence ground truth is available on the run — `extraction_category_presence` to the document trace. Presence expectations are derived from Hub `cuad_clause_labels` or flattened `expected_fields.cuad_clauses`; the score is omitted (not emitted as 0.0) when there is no CUAD presence GT. On grounded runs `graph/build_graph.py` suppresses the `pipeline-result` generation entirely when the verdict is unambiguous — saving both LLM-as-judge evaluator calls.
 
 ### LLM-as-judge
 
@@ -299,9 +328,31 @@ The `judge` agent (`agents/judge.py`, offline — not in the document graph) aud
 
 The same rubrics are configured as **two independent live LLM-as-a-Judge evaluators in the Langfuse project** (`scripts/sync_evaluators.py`): the pipeline emits a single `pipeline-result` generation per document trace, and two observation rules independently evaluate it. `mailroom-pipeline-judge` returns a **CORRECT/PARTIAL/MISS** verdict — PARTIAL for substantially correct runs with limited material gaps, MISS reserved for wrong class/stage, contradictions, failed runs, or broad omission; `mailroom-pipeline-quality` returns a proportional **0.0-1.0 quality score**, so partial-but-useful extractions are not flattened into MISS. The quality score never replaces or alters the run verdict. Grounded runs use a labeled, pretty-printed expected-fields input block and a cleaned schema-only output, cutting ~90% of judge tokens. Live runs without ground truth use visible source text. The script also ensures an LLM connection for the judge provider exists (OpenRouter key from `.env`) and prunes any stale mailroom evaluators/rules.
 
-The pilot samples are mirrored into Langfuse datasets — one **per source corpus** (`scripts/sync_dataset.py`): `mailroom-pilot` (original samples), `mailroom-pilot-legalbench`, `mailroom-pilot-atticus`, and `mailroom-pilot-pileoflaw`. One item per sample with document text, ground truth (`expected_doc_class`, `expected_stage`, `expected_fields`) and manifest metadata — for experiments and judge calibration.
+The pilot samples are mirrored into Langfuse datasets — one **per source corpus** (`scripts/sync_dataset.py`): `mailroom-pilot` (original samples), `mailroom-pilot-legalbench`, and `mailroom-pilot-atticus`. Pile of Law court opinions remain on disk but are no longer in the live manifest (`court_opinion` was retired). One item per sample with document text, ground truth (`expected_doc_class`, `expected_stage`, `expected_fields`) and manifest metadata — for experiments and judge calibration.
 
-Production runs additionally emit self-evident scores with no ground truth (`parse_error`, `schema_valid`, `stage_completed`, `guardrail_triggered`, confidence values) from `observability/scores.py`, and pilot runs add ground-truth scores (`class_correct`, `stage_correct`, `confidence_calibration_error`, `expected_field_presence`). All score configs are auto-created in Langfuse by `ensure_score_configs()`.
+Production runs additionally emit self-evident scores with no ground truth (`parse_error`, `schema_valid`, `stage_completed`, `success_rate`, `guardrail_triggered`, confidence values) from `observability/scores.py`. `success_rate` is the production straight-through-processing flag: 1 only when the document archived in one pass with no retry, Lane A, arbiter, boss, human review, guardrail, or transient reprocess. Incoming live documents are zero-shot — this flag does not consult `class_correct`, field GT, or the hosted LLM-judge CORRECT/PARTIAL/MISS overlay. Pilot runs still add ground-truth scores (`class_correct`, `stage_correct`, `confidence_calibration_error`, `expected_field_presence`) for eval. All score configs are auto-created in Langfuse by `ensure_score_configs()`. The-Mailroom metrics page tiles FIRST PASS from this score (with a routing-path fallback for older traces).
+
+## The-Mailroom floor (Hugging Face Observatory)
+
+[The-Mailroom](https://github.com/Exios66/The-Mailroom) is the Langfuse-only
+visualizer (pixel console, hosted Observatory, TUI). The hosted floor is a
+Docker Space (`mailroom-observatory`, port 7860). Inbox **Queue a document**
+and REVIEW resolve still need **this** API as a reachable producer
+([PR #30](https://github.com/Exios66/The-Mailroom/pull/30)):
+
+```
+MAILROOM_PIPELINE_URL=https://lucius-morningstar-mailroom-producer.hf.space
+MAILROOM_PIPELINE_TOKEN=$MAILROOM_API_TOKEN
+MAILROOM_PIPELINE_API_PREFIX=/v1
+```
+
+Live Observatory: [`Lucius-Morningstar/mailroom-observatory`](https://huggingface.co/spaces/Lucius-Morningstar/mailroom-observatory)
+(`https://lucius-morningstar-mailroom-observatory.hf.space`). `127.0.0.1:8000`
+works only when both processes share a host. Observatory
+`POST /api/inbox/enqueue` → producer `POST /v1/upload` (202). REVIEW →
+`POST /v1/review/{doc_id}/resolve`. `GET /health` advertises `producer`,
+`review_resolve`, and `inbox_upload`. Pairing checklist:
+[`deploy/space/PAIRING.md`](../deploy/space/PAIRING.md).
 
 ## Guardrails
 

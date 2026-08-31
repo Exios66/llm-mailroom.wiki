@@ -29,7 +29,7 @@ Key design points:
 - When a managed prompt is active, it's passed to the OpenAI call as `langfuse_prompt=`, linking each generation to its exact prompt version in the trace UI.
 - Every agent has a distinct system prompt ("personality") aligned with its role
 
-**Two of the agents — the Sorter and the Contracts Specialist — are vendored LangChain agents** (from `github.com/Exios66/llm-entity-extraction`, kept in sync with that repo's append-only prompt lineage — last verified against its `main` @ `08f9bd7`, 2026-08-23), imported into `langchain_agents/` with mailroom plumbing adapted in (pages/vision, run-deadline checks, per-call usage accounting — each adaptation marked `MAILROOM PATCH`). They use `langchain-openai`'s `ChatOpenAI` + `with_structured_output` instead of the mailroom's `agents/base.py` plumbing, and their system prompts resolve **by version key** through `langchain_agents/prompts.py:PROMPT_VERSIONS`: the production aliases are `"sorter"` → `SORTER_PROMPT_V13` (adds `insurance_claim`; derived from V0) and `"contracts_specialist"` → the base extraction prompt (the upstream production config). The full eval history rides along in-repo (`sorter_v0…v13`, vision v0–v1, `contracts_specialist_v1…v31`) so evaluation loops can pin exactly one version per experiment — they bypass `get_managed_prompt`/Langfuse prompt linking (generations are still auto-traced via the langfuse-openai SDK patch). All other agents follow the `BaseAgent` contract below.
+**Two of the agents — the Sorter and the Contracts Specialist — are vendored LangChain agents** (from `github.com/Exios66/llm-entity-extraction`, kept in sync with that repo's append-only prompt lineage — re-vendored to the sibling's current HEAD on 2026-08-15), imported into `langchain_agents/` with mailroom plumbing adapted in (pages/vision, run-deadline checks, per-call usage accounting — each adaptation marked `MAILROOM PATCH`). They use `langchain-openai`'s `ChatOpenAI` + `with_structured_output` instead of the mailroom's `agents/base.py` plumbing, and their system prompts resolve **by version key** through `langchain_agents/prompts.py:PROMPT_VERSIONS`: the production aliases are `"sorter"` → `SORTER_PROMPT_V14` (V12 CUAD-subtype lineage + mailroom pipeline doctrine; V13 remains a frozen insurance-class experiment derived from V0) and `"contracts_specialist"` → `CONTRACTS_SPECIALIST_PROMPT_V33` (V32 + pared checklist doctrine — no open-ended `key_obligations` / `termination_clauses`). The full eval history rides along in-repo (`sorter_v0…v14`, vision v0–v1, `contracts_specialist_v1…v33`) so evaluation loops can pin exactly one version per experiment — they bypass `get_managed_prompt`/Langfuse prompt linking (generations are still auto-traced via the langfuse-openai SDK patch). All other agents follow the `BaseAgent` contract below.
 
 ---
 
@@ -49,7 +49,21 @@ Key design points:
 
 The Sorter is the first LLM call in the pipeline. It reads the document text and determines which of the configured document classes it belongs to. The list of available classes is dynamically read from `config/taxonomy.yaml`, so adding a new document type automatically expands the Sorter's options.
 
-The Sorter is a **vendored LangChain agent** (`agents/sorter.py` re-exports `langchain_agents.sorter_agent.SorterAgent`): it classifies via `with_structured_output` against the `SORTER_SCHEMA`, uses the eval-validated `sorter_v5` prompt, and adds a **contract-subtype dimension** — for contracts it assigns one of 25 CUAD agreement families (affiliate, license, distributor, franchise, …) plus `other` (`CONTRACT_SUBTYPE_KEYS`, normalized via `normalize_subtype`; non-contracts carry `contract_subtype=None`). `classify()` returns a 4-tuple `(doc_type, contract_subtype, confidence, reasoning)`; the subtype flows into state, the classification guard, the extraction handoff context, the report, and the catalog. Truncation past the input budget uses the upstream **HEAD+TAIL window** (opening + closing portions where term/termination/governing-law/signatures live).
+The Sorter is a **vendored LangChain agent** (`agents/sorter.py` re-exports `langchain_agents.sorter_agent.SorterAgent`): it classifies via `with_structured_output` against the `SORTER_SCHEMA`, uses the production `sorter_v14` prompt (V12 CUAD-subtype lineage + mailroom pipeline doctrine), and adds a **contract-subtype dimension** — for contracts it assigns one of 25 CUAD agreement families (affiliate, license, distributor, franchise, …) plus `other` (`CONTRACT_SUBTYPE_KEYS`, normalized via `normalize_subtype`; non-contracts carry `contract_subtype=None`). `classify()` returns a 4-tuple `(doc_type, contract_subtype, confidence, reasoning)`; the subtype flows into state, the classification guard, the extraction handoff context, the report, and the catalog. Truncation past the input budget uses the upstream **HEAD+TAIL window** (opening + closing portions where term/termination/governing-law/signatures live).
+
+---
+
+### 1b. Sorter Reviewer (`agents/sorter_reviewer.py`)
+
+| Attribute | Value |
+|---|---|
+| **Node** | `review_classify` (Lane A) |
+| **Trigger** | Medium-band classification that survived `retry_classify` |
+| **Input** | Document text (+ page images); **blind** to the sorter's answer |
+| **Output** | Independent `doc_type` + `contract_subtype` + `doc_subclass` + `confidence` |
+| **Personality** | Independent second opinion; agreement is computed by the graph, not the model |
+
+Fires only where the pipeline would previously have pinged a human. Independence is the point: the reviewer never sees the sorter's label. The graph node compares the two opinions and either applies the reviewer's class or escalates to human review.
 
 ---
 
@@ -58,7 +72,7 @@ The Sorter is a **vendored LangChain agent** (`agents/sorter.py` re-exports `lan
 | Attribute | Value |
 |---|---|
 | **Node** | `extract`, `retry_extract` |
-| **Trigger** | `doc_type == contract` |
+| **Trigger** | `doc_type` is `contract` (CUAD) or `merger_agreement` (MAUD) |
 | **Input** | Contract text + `ContractExtraction` schema (+ page images) |
 | **Output** | Structured extraction + confidence |
 | **Personality** | Meticulous, formal, precise to a fault |
@@ -66,17 +80,19 @@ The Sorter is a **vendored LangChain agent** (`agents/sorter.py` re-exports `lan
 **Output schema fields:**
 | Field | Type | Description |
 |---|---|---|
-| `document_name` | `str \| None` | The name of the contract (e.g. 'Web Hosting Agreement') |
+| `document_name` | `str \| None` | The name of the contract |
 | `parties` | `list[str]` | All named parties |
 | `effective_date` | `str \| None` | Contract effective date |
 | `term_length` | `str \| None` | Duration |
-| `termination_clauses` | `list[str]` | Termination provisions |
 | `governing_law` | `str \| None` | Governing jurisdiction |
-| `key_obligations` | `list[str]` | Performance obligations |
-| `contract_value` | `str \| None` | Total value |
+| `contract_value` | `str \| None` | Total value / MAUD consideration token |
 | `renewal_terms` | `str \| None` | Renewal conditions |
+| `cuad_family` | `str \| None` | CUAD agreement family |
+| `merger_consideration` | `str \| None` | MAUD consideration token |
+| `cuad_clauses` | `list[str]` | Present CUAD categories as `"<label>: <evidence>"` |
+| `maud_clauses` | `list[str]` | Answered MAUD questions as `"<question>: <evidence>"` |
 
-The Contracts Specialist is also a **vendored LangChain agent** (`agents/contracts_specialist.py` re-exports `langchain_agents.specialist_agents.ContractsSpecialist`): `contracts_specialist_v11` prompt, `normalize_extraction` guarantees every schema field is present, and a missing `confidence` is derived from the share of fields actually found. It accepts a **`handoff_context`** — the chained-eval pattern: the graph passes the sorter's classification (`doc_type` + `contract_subtype` + confidence) into the extraction call so the specialist extracts with the expected clause set of that agreement family in mind. The other five specialists accept the same optional `handoff_context` parameter.
+The Contracts Specialist is also a **vendored LangChain agent** (`agents/contracts_specialist.py` re-exports `langchain_agents.specialist_agents.ContractsSpecialist`): production prompt `contracts_specialist_v33` (pared CUAD/MAUD checklists — no open-ended `key_obligations` / `termination_clauses`), `normalize_extraction` guarantees every schema field is present, and a missing `confidence` is derived from the share of fields actually found. It extracts **two live classes** that share `ContractExtraction`: CUAD `contract` and MAUD `merger_agreement` (taxonomy `specialist: contracts_specialist`; they are not interchangeable labels). It accepts a **`handoff_context`** — the chained-eval pattern: the graph passes the sorter's classification (`doc_type` + `contract_subtype` / MAUD consideration + confidence) into the extraction call so the specialist extracts with the expected clause set of that agreement family in mind. The other four specialists accept the same optional `handoff_context` parameter.
 
 ---
 
@@ -94,39 +110,20 @@ The Contracts Specialist is also a **vendored LangChain agent** (`agents/contrac
 | Field | Type | Description |
 |---|---|---|
 | `entity_name` | `str` | Legal entity name |
-| `record_type` | `str` | bylaws, resolution, minutes, formation, etc. |
+| `record_type` | `str` | Hub extract tokens: `articles_of_incorporation`, `bylaws`, `powers_of_attorney`, `rights_instrument`, `other` (sorter catalog is wider) |
 | `effective_date` | `str \| None` | Date the record took effect |
-| `key_provisions` | `list[str]` | Key governance provisions |
+| `intent` | `str \| None` | Short controlled label (e.g. `record_governance`) |
+| `subject_matter` | `str \| None` | One grounded sentence |
+| `keywords` | `list[str]` | Up to 8 grounded terms |
 | `signatories` | `list[str]` | Who signed/approved |
 | `jurisdiction` | `str \| None` | State/country of incorporation |
 | `filing_number` | `str \| None` | Official filing reference |
 
----
-
-### 4. Due Diligence Specialist (`agents/due_diligence_specialist.py`)
-
-| Attribute | Value |
-|---|---|
-| **Node** | `extract`, `retry_extract` |
-| **Trigger** | `doc_type == due_diligence` |
-| **Input** | Document text + `DueDiligenceExtraction` schema |
-| **Output** | Structured extraction + confidence |
-| **Personality** | Skeptical, flags inconsistencies aggressively |
-
-**Output schema fields:**
-| Field | Type | Description |
-|---|---|---|
-| `target_entity` | `str` | Entity being investigated |
-| `diligence_type` | `str` | Financial, legal, operational, etc. |
-| `material_findings` | `list[str]` | Significant facts discovered |
-| `risk_flags` | `list[str]` | Identified risks |
-| `outstanding_items` | `list[str]` | Open questions |
-| `document_date` | `str \| None` | Report date |
-| `prepared_by` | `str \| None` | Author |
+**Honest gap (dojo 0.11.0):** there is **no external extraction benchmark** for this class (nothing CUAD/MAUD-shaped). The published `docclass-merged` set has 39 `corporate_record` rows with record-type subclasses; Hub extract inventory stays the five tokens above — do not treat those 39 rows as clause-level gold. Mailroom scores a **local extraction pack** (`observability.local_eval_packs`, mock/check only) with schema-complete `expected_fields` (entity_name, subject_matter, keywords, signatories, …) from committed fixtures. Extra Hub `ground_truth` columns are joined when present, never invented.
 
 ---
 
-### 5. Correspondence Specialist (`agents/correspondence_specialist.py`)
+### 4. Correspondence Specialist (`agents/correspondence_specialist.py`)
 
 | Attribute | Value |
 |---|---|
@@ -144,16 +141,17 @@ The Contracts Specialist is also a **vendored LangChain agent** (`agents/contrac
 | `additional_recipients` | `list[str]` | Cc'd / copied parties |
 | `communication_type` | `str` | letter, email, memo, notice, demand, etc. |
 | `communication_date` | `str \| None` | When it was sent |
-| `key_points` | `list[str]` | Main points made |
+| `intent` | `str \| None` | Short controlled label (e.g. `demand_payment`) |
+| `subject_matter` | `str \| None` | One grounded sentence |
+| `keywords` | `list[str]` | Up to 8 grounded terms |
 | `demand_amount` | `float \| None` | Exact dollar amount demanded (demand letters) |
-| `action_items` | `list[str]` | Actions required |
+| `action_items` | `list[str]` | At most 3 concrete actions |
 | `urgency` | `str` | routine, time-sensitive, urgent, critical |
-| `referenced_communications` | `list[str]` | Prior letters/notices this message references |
 | `confidence` | `float` | Extraction confidence (evidence-derived) |
 
 ---
 
-### 6. Compliance Specialist (`agents/compliance_specialist.py`)
+### 5. Compliance Specialist (`agents/compliance_specialist.py`)
 
 | Attribute | Value |
 |---|---|
@@ -175,36 +173,11 @@ The Contracts Specialist is also a **vendored LangChain agent** (`agents/contrac
 | `status` | `str \| None` | draft, filed, pending, overdue |
 | `reference_number` | `str \| None` | Accession/tracking number |
 
----
-
-### 7. Court Opinions Specialist (`agents/court_opinions_specialist.py`)
-
-| Attribute | Value |
-|---|---|
-| **Node** | `extract`, `retry_extract` |
-| **Trigger** | `doc_type == court_opinion` |
-| **Input** | Document text + `CourtOpinionExtraction` schema |
-| **Output** | Structured extraction + confidence |
-| **Personality** | Meticulous, reports holdings without editorializing |
-
-**Output schema fields:**
-| Field | Type | Description |
-|---|---|---|
-| `case_name` | `str` | Style of the case (e.g. Smith v. Jones) |
-| `court` | `str` | Issuing court |
-| `date_decided` | `str \| None` | Decision date |
-| `docket_number` | `str \| None` | Case/docket number |
-| `opinion_type` | `str` | published, memorandum, per curiam, order, etc. |
-| `parties` | `list[str]` | Named parties from the caption |
-| `holding` | `str` | The rule of law established |
-| `legal_issues` | `list[str]` | Questions of law presented and decided |
-| `outcome` | `str` | affirmed, reversed, remanded, denied, granted |
-| `citations` | `list[str]` | Reporter citations and docket numbers |
-| `authored_by` | `str \| None` | Authoring judge |
+**Honest gap (dojo 0.11.0):** `compliance_filing` has **zero rows** in `Lucius-Morningstar/docclass-merged`. The Hub SEC form-body inventory (`10-K`, `10-Q`, `8-K`, …) is the live subclass catalog; the suite scores typed extraction plus that inventory. The HF pilot (`scripts/run_hf_pilot.py`) therefore omits this class from Hub `--real` — it must not report a corpus accuracy at n=0. A **local pack** of committed fixtures (10-K + state filing) is scored on `--check` / `--mock` only.
 
 ---
 
-### 8. Insurance Claims Specialist (`agents/insurance_claims_specialist.py`)
+### 6. Insurance Claims Specialist (`agents/insurance_claims_specialist.py`)
 
 | Attribute | Value |
 |---|---|
@@ -221,36 +194,48 @@ The Contracts Specialist is also a **vendored LangChain agent** (`agents/contrac
 | `policy_number` | `str \| None` | Policy the claim is filed under |
 | `insurer` | `str` | Insurance carrier |
 | `insured_party` | `str` | Policyholder / insured party |
-| `claim_type` | `str` | auto, property, liability, health, life, workers_comp, other |
+| `claim_type` | `str` | CMS/DE-SynPUF `pde` / `inpatient` / `outpatient` / `carrier`, plus legacy FNOL lines (`auto`, `property`, `liability`, `health`, `life`, `workers_comp`, `other`) |
 | `date_of_loss` | `str \| None` | Date of the loss event |
 | `date_filed` | `str \| None` | Date the claim was filed |
 | `claimed_amount` | `float \| None` | Amount claimed |
-| `adjuster` | `str` | Assigned adjuster |
+| `adjuster` | `str \| None` | Assigned adjuster; null is valid for CMS / DE-SynPUF rows |
 | `damages_description` | `str` | Damages narrative |
 | `coverage_determination` | `str` | approved, denied, partial, pending |
 | `denial_reasons` | `list[str]` | Stated denial reasons |
 | `supporting_documents` | `list[str]` | Documents referenced as supporting the claim |
+| `intent` | `str \| None` | Short controlled label (e.g. `coverage_denial`) |
+| `subject_matter` | `str \| None` | One grounded sentence |
+| `keywords` | `list[str]` | Up to 8 grounded terms |
+| `claim_checklist` | `list[str]` | Present claim categories as `"<Category>: <evidence>"` |
 | `confidence` | `float` | Extraction confidence (evidence-derived) |
 
-The seventh first-class document class (added in mailroom v0.4.0 / KANBAN-067): integrated at every surface `court_opinion` touches — schema registry, taxonomy doc_class + agent block, graph dispatch node, classifier vocabulary, and sorter prompt coverage. **Honest gap:** unlike contract (CUAD), merger_agreement (MAUD), or correspondence (Enron), insurance_claim has no external benchmark corpus yet — CMS DE-SynPUF is the candidate source and EDA lives in [`claims-data-eda`](https://github.com/Exios66/claims-data-eda); samples are synthetic-only by design until that corpus lands.
+A first-class document class (added in mailroom v0.4.0 / KANBAN-067): schema registry, taxonomy doc_class + agent block, graph dispatch node, classifier vocabulary, and sorter prompt coverage.
+
+**Honest gap (dojo 0.11.0):** Hub rows are CMS DE-SynPUF source tables (`carrier`/`inpatient`/`outpatient`/`pde`). Typed extraction plus field-micro P/R/F1/F2 are scored. **`determination_consistency` and `amount_exactness` are registered scorers**; CMS GT is homogeneous (all `coverage_determination=approved` with empty `denial_reasons`), so Hub `determination_consistency` is **gated** (not a quality KPI on GT-shaped rows). A local contrast pack (approved / denied / partial) exercises the scorer off that tautology. The same three determinations also live on the pilot manifest as synthetic mock-only PDFs (`insurance_01` approved / `insurance_02` denied / `insurance_03` partial, rendered from `docs/examples/sources/insurance/` by `prepare_samples.py`) so `--mock` pilots cover `insurance_claim` end-to-end; `--real` refuses them via `is_real_sample`. Mailroom still records a local field invariant on traces. Candidate corpus EDA lives in [`claims-data-eda`](https://github.com/Exios66/claims-data-eda).
 
 ---
 
-### 9. Reporter (`agents/reporter.py`)
+### Retired classes (`court_opinion`, `due_diligence`)
+
+Retired from the live pipeline in v0.5.0 / PR #21. The sorter emits `unknown` (human review); there is no specialist dispatch, extraction schema, or managed prompt. Dojo keeps historical suites with `retired=True` (`list_suites(live_only=True)` excludes them). **Court opinions:** LegalBench remains the real benchmark surface. **Due diligence:** zero rows in `docclass-merged`.
+
+---
+
+### 7. Report assembler (`agents/reporter.py`)
 
 | Attribute | Value |
 |---|---|
 | **Node** | `compile_report` |
-| **Trigger** | Extraction complete, confidence sufficient |
-| **Input** | All manifest data for the document |
-| **Output** | Matter-record summary entry |
-| **Personality** | Big-picture synthesizer, clean summaries |
+| **Trigger** | Extraction complete, confidence sufficient (or arbiter `accept_with_caveats`) |
+| **Input** | Specialist extraction + optional arbiter caveats |
+| **Output** | Deterministic `_report` string on `extracted_data` |
+| **Personality** | none — procedural |
 
-The Reporter does NOT extract new data — it compiles and refines what the specialists already extracted. Its output goes into the `extracted_data._report` field.
+Happy-path LLM calls stop at classify + extract. `compile_report` is a **procedural** assembler (no `get_llm("reporter")`): it formats the specialist JSON plus any durable arbiter caveats into `extracted_data._report`. Archivist remains the success-path durable sink.
 
 ---
 
-### 10. Archivist (`agents/archivist.py`)
+### 8. Archivist (`agents/archivist.py`)
 
 | Attribute | Value |
 |---|---|
@@ -261,13 +246,28 @@ The Reporter does NOT extract new data — it compiles and refines what the spec
 | **Personality** | Quiet, exhaustive, never skips a step |
 
 The Archivist is NOT an LLM agent — it's a procedural function that:
+
 1. Moves the file to `/archive/<matter_id>/<doc_type>/`
 2. Writes the manifest as a JSON sidecar
 3. Creates a hash-chained audit log entry
 
 ---
 
-### 11. Boss (`agents/boss.py`)
+### 8b. Intake clerk (`agents/intake.py`)
+
+| Attribute | Value |
+|---|---|
+| **Node** | nested under `ingest` (span `normalize-intake`) |
+| **Trigger** | every document after text extraction |
+| **Input** | transcribed `doc_text` |
+| **Output** | cleaned text + stats (`messy`, `changed`, hyphen unwraps, collapsed blanks) |
+| **Personality** | none — deterministic whitespace / NBSP / hyphen-unwrap |
+
+Procedural, not an LLM agent. Clerk gold lives in `llm_dojo_scoring.intake` (dojo PR #5); `agents/intake.py` re-exports the primitives and emits the live `normalize-intake` span (dojo's own `apply_intake` is span-less). The-Mailroom still mirrors `deterministic_normalize` / `looks_messy` in `mailroom_ui/intake_normalize.py` and reads the span on every `document-pipeline` trace. Hugging Face pilots (`scripts/run_hf_pilot.py`) depend on this span so FLOOR / TUI / Observatory can show intake-changed / messy counts. Live runs also attach `get_suite("intake")` scores (`intake_prep_completeness`, changed/messy rates, hyphen/blank counts).
+
+---
+
+### 9. Boss (`agents/boss.py`)
 
 | Attribute | Value |
 |---|---|
@@ -286,7 +286,7 @@ Both share the same system prompt voice — consistent persona across both invoc
 
 ---
 
-### 12. PDF Transcriber (`agents/pdf_transcriber.py`)
+### 10. PDF Transcriber (`agents/pdf_transcriber.py`)
 
 | Attribute | Value |
 |---|---|
@@ -300,17 +300,33 @@ A hybrid agent: text-based PDFs are transcribed **directly** from `pdfplumber`/`
 
 ---
 
-### 13. Judge (`agents/judge.py`)
+### 10b. Image Extractor (`agents/image_extractor.py`)
 
 | Attribute | Value |
 |---|---|
-| **Node** | None — offline evaluator (`scripts/run_quality_judges.py`) |
-| **Trigger** | Pilot run complete |
-| **Input** | Document text + extracted data (+ sorter reasoning) |
-| **Output** | Task-spec scores: completeness, classification, correctness |
+| **Node** | `ingest` (via `_read_file_text` / `_extract_text_from_image`) |
+| **Trigger** | Image file (jpg/png/gif/webp/tiff/bmp) |
+| **Input** | Image bytes as a data-URI |
+| **Output** | Visible text + confidence + method (`vision`) |
+| **Personality** | Faithful transcription of visible text — no interpretation |
+
+A vision LLM agent with its own `taxonomy.yaml` entry and Langfuse-managed prompt (`mailroom-image_extractor`). Transient provider failures retry through `retry_chat_completion`; persistent failure raises so ingest can route the document to review rather than silently substituting a fallback marker.
+
+---
+
+### 11. Judge (`agents/judge.py`)
+
+| Attribute | Value |
+|---|---|
+| **Node** | `judge_verify` (Lane B) **and** offline (`scripts/run_quality_judges.py`) |
+| **Trigger** | In-graph: any extraction in the ambiguous band (`low <= extraction_confidence < judge_band_high`). Offline: a finished pilot run. |
+| **Input** | Document text + extracted data (+ sorter reasoning, offline) |
+| **Output** | Completeness / classification / correctness scores + labels |
 | **Personality** | Expert legal reviewer; rubric-driven, evidence-citing |
 
-The Judge is not part of the document graph. It audits pipeline output against the **task specification** (taxonomy doc classes + extraction schemas):
+The Judge is **part of the document graph** as the gated Lane B completeness check (`judge_verify_node`). Most documents never see this call: clean high-confidence extractions skip it (zero added LLM calls). When it fires, verdicts land on state (`complete` proceeds, `partial`/`incomplete` go to the arbiter, hard failure fail-safes) and scores are emitted via `observability.scores.emit_in_pipeline_judge_scores`.
+
+The same agent also runs **offline** against a finished pilot (`scripts/run_quality_judges.py`) and audits pipeline output against the **task specification** (taxonomy doc classes + extraction schemas):
 
 | Method | Measures |
 |---|---|
@@ -318,7 +334,38 @@ The Judge is not part of the document graph. It audits pipeline output against t
 | `judge_classification` | Is the sorter's assigned class correct for the document? |
 | `judge_extraction_correctness` | Are extracted values factually accurate (no fabrication)? |
 
-Each dimension returns a score + label + reasoning, ingested as Langfuse scores on the document's trace. Run with `PYTHONPATH=src python src/scripts/run_quality_judges.py --real` (or `--mock`).
+Each dimension returns a score + label + reasoning, ingested as Langfuse scores on the document's trace. Offline run: `PYTHONPATH=src python src/scripts/run_quality_judges.py --real` (or `--mock`).
+
+---
+
+### 11b. Arbiter (`agents/arbiter.py`)
+
+| Attribute | Value |
+|---|---|
+| **Node** | `arbiter` (Lane B) |
+| **Trigger** | In-pipeline judge verdict is `partial` or `incomplete` |
+| **Input** | Specialist extraction **and** the judge's findings |
+| **Output** | Bounded decision: `accept_with_caveats` / `retry_extraction` / `human_review` |
+| **Personality** | Final judgment authority; constrained to three outcomes |
+
+When the completeness judge rejects an extraction, the arbiter — not the raw pipeline — decides. `retry_extraction` is bounded by `arbiter_retry_max` (`retry_extraction` approval-inclusive; the state counter `arbiter_retry_count` is compared against it); exhausted retries escalate to human review.
+
+---
+
+## Evaluating individual agents
+
+Live Langfuse evaluators stay **pipeline-level** (`pipeline-result` generation, two independent judges) by design. To score one agent without running the 13-node graph, use the local isolation harness:
+
+```bash
+PYTHONPATH=src python src/scripts/run_agent_eval.py --list
+PYTHONPATH=src python src/scripts/run_agent_eval.py --agent sorter --mock
+PYTHONPATH=src python src/scripts/run_agent_eval.py --agent insurance_claims_specialist --mock --n 3
+PYTHONPATH=src python src/scripts/run_agent_eval.py --agent all --mock --n 1 --self-check
+```
+
+`observability/agent_eval.py` loads labeled cases from test fixtures, local eval packs, and the live manifest; invokes a single agent; and scores with the same deterministic classifiers / field scorers the pipeline uses. `--real` is gated by `prepare_samples.is_real_sample` (CUAD / LegalBench only) — synthetic insurance / compliance / corporate / correspondence samples are mock-only, matching `run_pilot.py`.
+
+This is the methodology for iterating on a single specialist or the sorter without paying for a full document-pipeline run. It does **not** replace the live `mailroom-pipeline-judge` / `mailroom-pipeline-quality` evaluators.
 
 ---
 
